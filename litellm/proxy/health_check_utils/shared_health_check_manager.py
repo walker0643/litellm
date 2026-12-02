@@ -16,7 +16,8 @@ from litellm.constants import (
     HEALTH_CHECKS_TARGET,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.proxy.health_check import perform_health_check
+from litellm.proxy.health_check import health_check_filter_kwargs_from_general_settings, perform_health_check
+from litellm.proxy.health_check_utils.http_probe import HealthCheckMethod
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -210,6 +211,7 @@ class SharedHealthCheckManager:
         max_concurrency: int | None = None,
         health_check_skip_disabled_background_models: bool = False,
         router: "Router | None" = None,
+        health_check_method: HealthCheckMethod = "inference",
     ) -> tuple[list[Mapping[str, object]], list[Mapping[str, object]], dict[str, object]]:
         """
         Perform health check with shared state coordination.
@@ -230,6 +232,12 @@ class SharedHealthCheckManager:
         Returns:
             Tuple of (healthy_endpoints, unhealthy_endpoints)
         """
+        probe_options: Final = health_check_filter_kwargs_from_general_settings(
+            {
+                "health_check_method": health_check_method,
+                "health_check_skip_disabled_background_models": health_check_skip_disabled_background_models,
+            }
+        )
         # First, try to get cached results
         cached_results = await self.get_cached_health_check_results()
         if cached_results is not None:
@@ -259,8 +267,8 @@ class SharedHealthCheckManager:
                     model_list=model_list,
                     details=details,
                     max_concurrency=max_concurrency,
-                    health_check_skip_disabled_background_models=health_check_skip_disabled_background_models,
                     router=router,
+                    **probe_options,
                 )
 
                 # Cache the results
@@ -279,8 +287,8 @@ class SharedHealthCheckManager:
                     model_list=model_list,
                     details=details,
                     max_concurrency=max_concurrency,
-                    health_check_skip_disabled_background_models=health_check_skip_disabled_background_models,
                     router=router,
+                    **probe_options,
                 )
 
             # Lock not acquired — poll for cached results until the lock
@@ -335,8 +343,8 @@ class SharedHealthCheckManager:
                 model_list=model_list,
                 details=details,
                 max_concurrency=max_concurrency,
-                health_check_skip_disabled_background_models=health_check_skip_disabled_background_models,
                 router=router,
+                **probe_options,
             )
 
     @with_service_target(HEALTH_CHECKS_TARGET)

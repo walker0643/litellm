@@ -4138,7 +4138,7 @@ async def _live_narrowed_model_ids(
 
     from litellm.proxy.health_endpoints._health_endpoints import health_endpoint
 
-    async def fake_probe(model_list, details=True, max_concurrency=None, instrumentation_context=None):
+    async def fake_probe(model_list, details=True, max_concurrency=None, instrumentation_context=None, **_options):
         probed = [{"model": m["litellm_params"]["model"], "model_id": m["model_info"]["id"]} for m in model_list]
         return probed, [], {}
 
@@ -4502,7 +4502,7 @@ async def test_health_endpoint_records_an_alias_check_under_the_name_the_caller_
 
     from litellm.proxy.health_endpoints._health_endpoints import health_endpoint
 
-    async def fake_probe(model_list, details=True, max_concurrency=None, instrumentation_context=None):
+    async def fake_probe(model_list, details=True, max_concurrency=None, instrumentation_context=None, **_options):
         return [{"model": m["litellm_params"]["model"], "model_id": m["model_info"]["id"]} for m in model_list], [], {}
 
     with (
@@ -4852,7 +4852,7 @@ async def test_health_endpoint_model_param_reaches_the_wildcard_serving_a_team_a
 
     model_list: Final = [wildcard_deployment, _PROVIDER_PREFIXED_MODEL_LIST[2]]
 
-    async def fake_probe(model_list, details=True, max_concurrency=None, instrumentation_context=None):
+    async def fake_probe(model_list, details=True, max_concurrency=None, instrumentation_context=None, **_options):
         return [{"model": m["litellm_params"]["model"], "model_id": m["model_info"]["id"]} for m in model_list], [], {}
 
     with (

@@ -772,6 +772,7 @@ from litellm.proxy.health_check import (
     perform_health_check,
     public_wildcard_children,
     split_by_model_ids,
+    validate_deployment_http_health_check,
 )
 from litellm.proxy.health_endpoints._health_endpoints import router as health_router
 from litellm.proxy.health_endpoints.deployment_warning_endpoints import router as deployment_warning_router
@@ -7186,6 +7187,7 @@ class ProxyConfig:
                     name: typed_general_settings[name]
                     for name in (
                         "vector_store_deny_by_default",
+                        "health_check_method",
                         "search_tool_deny_by_default",
                         "claude_code_marketplace_auth_required",
                         "vertex_ai_pass_through_drop_anthropic_betas",
@@ -7461,7 +7463,9 @@ class ProxyConfig:
             router_params["model_list"] = model_list
             validate_auto_router_capability_limits(model_list, limit=_license_check.auto_router_capability_limit())
             print_startup_message("\033[32mLiteLLM: Proxy initialized with Config, Set models:\033[0m")
+            probe_method: Final = "http" if typed_general_settings.get("health_check_method") == "http" else "inference"
             for model in model_list:
+                validate_deployment_http_health_check(model, probe_method)
                 ### LOAD FROM os.environ/ ###
                 for k, v in model["litellm_params"].items():
                     if isinstance(v, str) and v.startswith("os.environ/") and not holds_secret_pointer(k):

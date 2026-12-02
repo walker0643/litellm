@@ -2901,6 +2901,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     background_health_checks: bool | None = Field(None, description="run health checks in background")
     health_check_interval: int = Field(300, description="background health check interval in seconds")
+    health_check_method: Literal["inference", "http"] = Field(
+        "inference",
+        description="Default deployment probe method. HTTP requires an explicit model_info.health_check_url.",
+    )
     health_check_concurrency: int | None = Field(
         None,
         description=(

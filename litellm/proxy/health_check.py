@@ -14,6 +14,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 
@@ -32,6 +33,12 @@ from litellm.constants import (
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.health_check_helpers import native_health_check_mode
 from litellm.litellm_core_utils.routing_common_utils import deployment_model_id_pin, is_model_capability_field
+from litellm.proxy.health_check_utils.http_probe import (
+    HTTP_HEALTH_CHECK_FIELDS,
+    HealthCheckMethod,
+    HTTPProbe,
+    run_http_probe,
+)
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     StrategyRouterDependency,
     classify_strategy_router_model,
@@ -67,6 +74,7 @@ HEALTH_DISPLAY_PARAMS: Final = (
             "tpm",
             "rpm",
             "error",
+            "health_check_response_time_ms",
             "raw_request_typed_dict",
             "x-ratelimit-remaining-requests",
             "x-ratelimit-remaining-tokens",
@@ -228,9 +236,14 @@ def clean_endpoint_data(endpoint_data: Mapping[str, object], details: bool | Non
 _clean_endpoint_data: Final = clean_endpoint_data
 
 
+class HealthCheckOptions(TypedDict):
+    health_check_skip_disabled_background_models: ReadOnly[bool]
+    health_check_method: NotRequired[ReadOnly[HealthCheckMethod]]
+
+
 def health_check_filter_kwargs_from_general_settings(
     general_settings: Mapping[str, object] | None,
-) -> dict[str, bool]:
+) -> HealthCheckOptions:
     """
     Build kwargs for ``perform_health_check`` from ``general_settings``.
 
@@ -239,11 +252,10 @@ def health_check_filter_kwargs_from_general_settings(
     (including on-demand ``GET /health``), matching the background loop behavior.
     """
     g: Final = general_settings or {}
-    return {
-        "health_check_skip_disabled_background_models": bool(
-            g.get("health_check_skip_disabled_background_models", False)
-        ),
-    }
+    skip_disabled: Final = bool(g.get("health_check_skip_disabled_background_models", False))
+    if g.get("health_check_method") == "http":
+        return {"health_check_skip_disabled_background_models": skip_disabled, "health_check_method": "http"}
+    return {"health_check_skip_disabled_background_models": skip_disabled}
 
 
 def parse_background_health_check_model_groups(
@@ -426,7 +438,9 @@ _WILDCARD_CHILD_ID_NAMESPACE: Final = uuid.uuid5(uuid.NAMESPACE_URL, "litellm:pu
 
 
 def _is_probe_tuning(key: str) -> bool:
-    return key in ("id", "mode", "base_model") or (key.startswith("health_check_") and key != "health_check_timeout")
+    return key in ("id", "mode", "base_model") or (
+        key.startswith("health_check_") and key != "health_check_timeout" and key not in HTTP_HEALTH_CHECK_FIELDS
+    )
 
 
 def _as_mapping(value: object) -> Mapping[str, object]:
@@ -686,23 +700,40 @@ def _finalize_strategy_router_endpoints(
     )
 
 
-async def _run_model_health_check(model: dict):
-    litellm_params = model["litellm_params"]
-    model_info: Final = model.get("model_info", {})
+def validate_deployment_http_health_check(deployment: Mapping[str, object], method: HealthCheckMethod) -> None:
+    if not _is_marker(deployment):
+        HTTPProbe.from_model_info(_as_mapping(deployment.get("model_info")), method)
+
+
+async def _run_model_health_check(model: Mapping[str, object], method: HealthCheckMethod = "inference"):
+    litellm_params: Final = _PROBE_PARAMS_ADAPTER.validate_python(model["litellm_params"])
+    model_info: Final = _as_mapping(model.get("model_info"))
 
     if _is_strategy_router_deployment(litellm_params):
         return {}
 
-    mode: Final = resolve_health_check_mode(
-        model_info,
-        litellm_params,  # any-ok: untyped router config dict
+    try:
+        http_probe: Final = HTTPProbe.from_model_info(model_info, method)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    if http_probe is not None:
+        model_group: Final = model.get("model_name")
+        return await run_http_probe(
+            http_probe,
+            deployment_id=_deployment_id(model),
+            model_group=model_group if isinstance(model_group, str) else None,
+        )
+
+    mode: Final = resolve_health_check_mode(model_info, litellm_params)
+    inference_params: Final = update_litellm_params_for_health_check(dict(model_info), litellm_params)
+    configured_timeout: Final = model_info.get("health_check_timeout")
+    timeout: Final = (
+        configured_timeout
+        if isinstance(configured_timeout, (int, float)) and configured_timeout
+        else HEALTH_CHECK_TIMEOUT_SECONDS
     )
-    litellm_params = update_litellm_params_for_health_check(  # rebind-ok: pre-existing rebinding on a rename-only line
-        model_info, litellm_params
-    )
-    timeout: Final = model_info.get("health_check_timeout") or HEALTH_CHECK_TIMEOUT_SECONDS
     probe_params: Final = (
-        {**litellm_params, "model_info": {"mode": model_info["mode"]}} if "mode" in model_info else litellm_params
+        {**inference_params, "model_info": {"mode": model_info["mode"]}} if "mode" in model_info else inference_params
     )
 
     return await run_with_timeout(
@@ -716,7 +747,9 @@ async def _run_model_health_check(model: dict):
     )
 
 
-async def _run_health_checks_with_bounded_concurrency(models: list, concurrency_limit: int) -> tuple[list[object], int]:
+async def _run_health_checks_with_bounded_concurrency(
+    models: Sequence[Mapping[str, object]], concurrency_limit: int, method: HealthCheckMethod = "inference"
+) -> tuple[list[object], int]:
     """
     Run health checks with at most `concurrency_limit` active tasks.
     Preserves result ordering to match `models`.
@@ -732,7 +765,7 @@ async def _run_health_checks_with_bounded_concurrency(models: list, concurrency_
             idx, next_model = next(model_iter)
         except StopIteration:
             return False
-        task: Final = asyncio.create_task(_run_model_health_check(next_model))
+        task: Final = asyncio.create_task(_run_model_health_check(next_model, method))
         tasks_to_index[task] = idx
         peak_in_flight = max(peak_in_flight, len(tasks_to_index))
         return True
@@ -757,10 +790,11 @@ async def _run_health_checks_with_bounded_concurrency(models: list, concurrency_
 
 
 async def _perform_health_check(
-    model_list: list,
+    model_list: Sequence[Mapping[str, object]],
     details: bool | None = True,
     max_concurrency: int | None = None,
     instrumentation_context: Mapping[str, object] | None = None,
+    health_check_method: HealthCheckMethod = "inference",
 ):
     """
     Perform a health check for each model in the list.
@@ -777,9 +811,13 @@ async def _perform_health_check(
     peak_in_flight = 0
     if isinstance(max_concurrency, int) and max_concurrency > 0:
         dispatch_mode = "bounded"
-        results, peak_in_flight = await _run_health_checks_with_bounded_concurrency(model_list, max_concurrency)
+        results, peak_in_flight = await _run_health_checks_with_bounded_concurrency(
+            model_list, max_concurrency, health_check_method
+        )
     else:
-        tasks: Final = [asyncio.create_task(_run_model_health_check(model)) for model in model_list]
+        tasks: Final = [
+            asyncio.create_task(_run_model_health_check(model, health_check_method)) for model in model_list
+        ]
         peak_in_flight = len(tasks)
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -804,8 +842,8 @@ async def _perform_health_check(
     exceptions_by_model_id: Final[dict] = {}
 
     for is_healthy, model in zip(results, model_list):
-        litellm_params = model["litellm_params"]
-        _model_id = (model.get("model_info") or {}).get("id")
+        litellm_params = _as_mapping(model.get("litellm_params"))
+        _model_id = _deployment_id(model)
 
         if isinstance(is_healthy, dict) and "error" not in is_healthy:
             cleaned = clean_endpoint_data({**litellm_params, **is_healthy}, details)
@@ -1096,6 +1134,7 @@ async def perform_health_check(
     health_check_skip_disabled_background_models: bool = False,
     router: "Router | None" = None,
     team_id: str | None = None,
+    health_check_method: HealthCheckMethod = "inference",
 ):
     """
     Perform a health check on the system.
@@ -1181,6 +1220,7 @@ async def perform_health_check(
             details,
             max_concurrency=max_concurrency,
             instrumentation_context=instrumentation_context,
+            health_check_method=health_check_method,
         )
         graded_healthy, graded_unhealthy = _finalize_strategy_router_endpoints(
             probed_healthy, probed_unhealthy, checked, router, dependency_probes

@@ -90,6 +90,7 @@ from litellm.proxy.common_utils.model_listing_utils import CallerAliases
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
+from litellm.proxy.health_check_utils.http_probe import HTTP_HEALTH_CHECK_FIELDS, HTTPProbe
 from litellm.proxy.management.teams.authz import TEAM_ADMIN_ONLY, is_team_admin
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management_endpoints.team_endpoints import (  # noqa: F401  # legacy module exports
@@ -2905,6 +2906,28 @@ def _canonical_session_tags(tags: Sequence[AwsSessionTag]) -> tuple[tuple[str, s
     return tuple(sorted((tag["Key"], tag["Value"]) for tag in tags))
 
 
+def _check_http_health_probe_write(
+    submitted: ModelInfo | None,
+    stored: ModelInfo | None,
+    user_api_key_dict: UserAPIKeyAuth,
+    settings: Mapping[str, object],
+) -> None:
+    if submitted is None:
+        return
+    old: Final = _dump_without_none(stored) if stored is not None else _EMPTY_MODEL_INFO
+    updates: Final = _dump_without_none(submitted)
+    changes_probe: Final = any(key in updates and updates[key] != old.get(key) for key in HTTP_HEALTH_CHECK_FIELDS)
+    if changes_probe and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail="Only proxy admins can configure HTTP deployment health checks.")
+    if changes_probe or "health_check_timeout" in updates:
+        try:
+            HTTPProbe.from_model_info(
+                {**old, **updates}, "http" if settings.get("health_check_method") == "http" else "inference"
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
 class ModelManagementAuthChecks:
     """
     Common auth checks for model management endpoints
@@ -3121,6 +3144,15 @@ class ModelManagementAuthChecks:
             LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
         ):
             raise HTTPException(status_code=403, detail="View-only users cannot manage models.")
+        if member_operation is not None:
+            from litellm.proxy.proxy_server import general_settings_view
+
+            _check_http_health_probe_write(
+                model_params.model_info if incoming_model_params is None else incoming_model_params.model_info,
+                model_params.model_info if member_operation == "update" else None,
+                user_api_key_dict,
+                general_settings_view(),
+            )
         ModelManagementAuthChecks._reject_team_inline_api_key_secret_reference(
             model_params=model_params, incoming_params=incoming_params, incoming_model_params=incoming_model_params
         )

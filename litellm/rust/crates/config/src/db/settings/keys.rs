@@ -67,6 +67,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "global_max_parallel_requests",
     "health_check_concurrency",
     "health_check_interval",
+    "health_check_method",
     "health_check_skip_blocked_background_models",
     "health_check_skip_disabled_background_models",
     "include_call_id_in_error_body",

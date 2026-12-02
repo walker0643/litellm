@@ -822,10 +822,12 @@ class AsyncHTTPHandler:
         http2: bool = False,
         token_exchange_engine: JwtBearerTokenExchangeEngine = default_token_exchange_engine,
         client: httpx.AsyncClient | None = None,
+        use_client_certificate: bool = True,
     ):
         self.timeout = timeout
         self.event_hooks = event_hooks
         self.ssl_verify = ssl_verify
+        self.use_client_certificate = use_client_certificate
         self.shared_session = shared_session
         self.transport = transport
         self.token_exchange_engine = token_exchange_engine
@@ -886,7 +888,7 @@ class AsyncHTTPHandler:
 
         # An SSL certificate used by the requested host to authenticate the client.
         # /path/to/client.pem
-        cert: Final = os.getenv("SSL_CERTIFICATE", litellm.ssl_certificate)
+        cert: Final = os.getenv("SSL_CERTIFICATE", litellm.ssl_certificate) if self.use_client_certificate else None
 
         if timeout is None:
             timeout = _DEFAULT_TIMEOUT

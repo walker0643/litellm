@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, TypeAdapter
-from typing_extensions import ReadOnly
+from typing_extensions import NotRequired, ReadOnly
 
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger
@@ -912,6 +912,8 @@ def _aggregate_health_check_results(
                     "error_message": None,
                 }
             model_results[key]["healthy_count"] += 1
+            if (duration := endpoint.get("health_check_response_time_ms")) is not None:
+                model_results[key]["response_time_ms"] = duration
 
     # Process unhealthy endpoints
     for endpoint in unhealthy_endpoints:
@@ -927,6 +929,8 @@ def _aggregate_health_check_results(
                     "error_message": None,
                 }
             model_results[key]["unhealthy_count"] += 1
+            if (failure_duration := endpoint.get("health_check_response_time_ms")) is not None:
+                model_results[key]["response_time_ms"] = failure_duration
             # Use the first error message encountered
             if not model_results[key]["error_message"] and error_message:
                 model_results[key]["error_message"] = str(error_message)[:500]
@@ -942,6 +946,7 @@ class _AggregatedHealthResult(TypedDict):
     healthy_count: ReadOnly[int]
     unhealthy_count: ReadOnly[int]
     error_message: ReadOnly[str | None]
+    response_time_ms: NotRequired[ReadOnly[float]]
 
 
 def _new_health_status(result: _AggregatedHealthResult) -> str:
@@ -1013,7 +1018,7 @@ async def _save_health_check_results_if_changed(
             healthy_count=result["healthy_count"],
             unhealthy_count=result["unhealthy_count"],
             error_message=result["error_message"],
-            response_time_ms=(time.time() - start_time) * 1000,
+            response_time_ms=result.get("response_time_ms", (time.time() - start_time) * 1000),
             details=None,
             checked_by=checked_by,
         )

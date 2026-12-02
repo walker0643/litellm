@@ -33482,6 +33482,13 @@ export interface components {
              */
             health_check_interval: number;
             /**
+             * Health Check Method
+             * @description Default deployment probe method. HTTP requires an explicit model_info.health_check_url.
+             * @default inference
+             * @enum {string}
+             */
+            health_check_method: "inference" | "http";
+            /**
              * Health Check Skip Blocked Background Models
              * @description When true, deployments with model_info.blocked set to true are skipped by background health checks. With background checks enabled, GET /health reads cached results and can return 503 for a skipped deployment because there is no healthy result. On-demand checks and Test Connection are unaffected.
              * @default false

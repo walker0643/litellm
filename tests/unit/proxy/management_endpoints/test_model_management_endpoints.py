@@ -9356,6 +9356,37 @@ class TestTeamMemberAutoRouterWrites:
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    async def test_team_admin_cannot_configure_http_health_probes(self, endpoint: str) -> None:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        row: Final = self._plain_row({})
+        database, actor = self._team_admin_setup(row)
+        info: Final = ModelInfo(
+            id=row.model_id,
+            team_id="member-team",
+            health_check_method="http",
+            health_check_url="https://health.example/ready",
+            health_check_bearer_token_env="PROBE_TOKEN",
+        )
+        request: Final = updateDeployment(model_info=info)
+        operation: Final = (
+            add_new_model(
+                Deployment(model_name="team-model", litellm_params=LiteLLM_Params(model="openai/local"), model_info=info),
+                actor,
+            )
+            if endpoint == "create"
+            else patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor)
+        )
+        with self._environment(database, row), pytest.raises((HTTPException, ProxyException)) as denied:
+            await operation
+        error: Final = denied.value
+        assert (error.status_code if isinstance(error, HTTPException) else int(error.code)) == 403
+        assert "Only proxy admins can configure HTTP deployment health checks" in str(error)
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
     async def test_team_admin_edits_resend_a_stored_environment_reference(self, endpoint: str) -> None:
         from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
