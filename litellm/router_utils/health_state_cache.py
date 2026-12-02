@@ -59,14 +59,16 @@ class DeploymentHealthCache:
                 str(e),
             )
 
-    def _extract_unhealthy_ids(self, states: DeploymentHealthStates | None) -> set[str]:
-        """The non-stale unhealthy deployment IDs."""
+    def _fresh_ids(self, states: DeploymentHealthStates | None, *, healthy: bool) -> frozenset[str]:
         now: Final = time.time()
-        return {
+        return frozenset(
             model_id
             for model_id, state in (states or {}).items()
-            if not state["is_healthy"] and now - state["timestamp"] < self.staleness_threshold
-        }
+            if state["is_healthy"] is healthy and now - state["timestamp"] < self.staleness_threshold
+        )
+
+    async def async_get_healthy_deployment_ids(self) -> frozenset[str]:
+        return self._fresh_ids(await self.async_get_states(), healthy=True)
 
     async def async_get_states(self) -> DeploymentHealthStates | None:
         """Every deployment's state, as the router core's health filter reads it; a failed read is None."""
@@ -87,7 +89,7 @@ class DeploymentHealthCache:
     async def async_get_unhealthy_deployment_ids(self, parent_otel_span: Span | None = None) -> set[str]:
         """Return set of deployment IDs currently marked unhealthy and not stale."""
         try:
-            return self._extract_unhealthy_ids(await self.store.get())
+            return set(self._fresh_ids(await self.store.get(), healthy=False))
         except Exception as e:
             verbose_logger.debug(
                 "DeploymentHealthCache::async_get_unhealthy_deployment_ids - Exception: %s",
@@ -98,7 +100,7 @@ class DeploymentHealthCache:
     def get_unhealthy_deployment_ids(self, parent_otel_span: Span | None = None) -> set[str]:
         """Sync version: return set of deployment IDs currently marked unhealthy and not stale."""
         try:
-            return self._extract_unhealthy_ids(self.store.get_sync())
+            return set(self._fresh_ids(self.store.get_sync(), healthy=False))
         except Exception as e:
             verbose_logger.debug(
                 "DeploymentHealthCache::get_unhealthy_deployment_ids - Exception: %s",

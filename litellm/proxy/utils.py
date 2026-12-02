@@ -11196,6 +11196,7 @@ def create_model_info_response(
     llm_router: Optional["Router"] = None,
     get_model_info: Callable[[str], ModelInfo] = litellm.get_model_info,
     team_id: str | None = None,
+    deployments: Sequence[Mapping[str, object]] | None = None,
 ) -> ModelInfoResponse:
     """
     Create a standardized OpenAI-compatible model object.
@@ -11218,10 +11219,13 @@ def create_model_info_response(
     )
     lookup_model: Final = alias_target if alias_target is not None else model_id
 
+    registry: Final = llm_router.registry() if llm_router is not None else None
     listing_info: Final = (
-        llm_router.registry().group(lookup_model, field="listing_info", team_id=team_id)
-        if llm_router is not None
-        else None
+        None
+        if registry is None
+        else registry.group(lookup_model, field="listing_info", team_id=team_id)
+        if deployments is None
+        else registry.group(lookup_model, field="listing_info", team_id=team_id, deployments=deployments)
     )
 
     # One entry per distinct model behind the listed name; (None,) when the router knows
@@ -11229,13 +11233,16 @@ def create_model_info_response(
     deployment_models: Final[tuple[str | None, ...]] = (
         listing_info.cost_map_keys if listing_info is not None and listing_info.cost_map_keys else (None,)
     )
-    listed_info: Final = _safe_get_model_info(lookup_model, get_model_info)
+    from litellm.utils import get_catalog_model_info
+
+    lookup: Final = get_model_info if deployments is None else get_catalog_model_info
+    listed_info: Final = _safe_get_model_info(lookup_model, lookup)
     candidate_sets: Final = tuple(
         _resolve_listing_model_info(
             deployment_model=deployment_model,
             listed_model=lookup_model,
             listed_info=listed_info,
-            get_model_info=get_model_info,
+            get_model_info=lookup,
         )
         for deployment_model in deployment_models
     )
@@ -11264,7 +11271,13 @@ def create_model_info_response(
             max_output_tokens = listing_info.max_output_tokens
 
     if llm_router is not None:
-        configured_mode: Final = llm_router.registry().group(lookup_model, field="mode")
+        configured_mode: Final = (
+            llm_router.registry().group(lookup_model, field="mode")
+            if deployments is None
+            else _as_str_mapping(deployments[0].get("model_info")).get("mode")
+            if deployments
+            else None
+        )
         if isinstance(configured_mode, str):
             base["mode"] = configured_mode
 

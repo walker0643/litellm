@@ -21,6 +21,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import CLAUDE_CODE_CLIENT, GATEWAY_CLIENT_HEADER
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.rust_bridge import _rust
 
@@ -37,6 +38,8 @@ claude_code_picker_accepts: Final = _rust.claude_code_picker_accepts
 def configured_display_names(
     entries: Sequence[tuple[str, str]],
     llm_router: Router | None,
+    *,
+    deployments: Mapping[str, Sequence[Mapping[str, object]]] = MappingProxyType({}),
 ) -> Mapping[str, str]:
     """response_id -> configured `model_info.display_name` for the listing entries
     that have one.
@@ -50,7 +53,13 @@ def configured_display_names(
         return MappingProxyType({})
     registry: Final = llm_router.registry()
     resolved: Final = (
-        (response_id, registry.group(lookup_id, field="display_name")) for response_id, lookup_id in entries
+        (
+            response_id,
+            registry.group(lookup_id, field="display_name")
+            if (rows := deployments.get(lookup_id)) is None
+            else first_deployment_label(rows, "display_name"),
+        )
+        for response_id, lookup_id in entries
     )
     return MappingProxyType(
         {response_id: display_name for response_id, display_name in resolved if display_name is not None}
@@ -63,6 +72,7 @@ def configured_descriptions(
     *,
     team_id: str | None,
     include_all_teams: bool = False,
+    eligible_deployments: Mapping[str, Sequence[Mapping[str, object]]] = MappingProxyType({}),
 ) -> Mapping[str, str]:
     if llm_router is None:
         return MappingProxyType({})
@@ -70,7 +80,9 @@ def configured_descriptions(
     deployments: Final = (
         (
             response_id,
-            next(
+            next(iter(rows), None)
+            if (rows := eligible_deployments.get(lookup_id)) is not None
+            else next(
                 (
                     deployment
                     for deployment in registry.deployments(lookup_id, source="named") or ()
@@ -84,7 +96,7 @@ def configured_descriptions(
     descriptions: Final = (
         (
             response_id,
-            cast(Mapping[object, object], deployment["model_info"]).get("description"),  # cast-ok: dict field
+            first_deployment_label((deployment,), "description"),
         )
         for response_id, deployment in deployments
         if deployment is not None and "model_info" in deployment
@@ -96,6 +108,12 @@ def configured_descriptions(
             if isinstance(description, str) and description
         }
     )
+
+
+def first_deployment_label(rows: Sequence[Mapping[str, object]], field: str) -> str | None:
+    info: Final = as_str_mapping(rows[0].get("model_info")) if rows else None
+    value: Final = info.get(field) if info is not None else None
+    return value if isinstance(value, str) and value else None
 
 
 def is_claude_code_client(headers: Mapping[str, str]) -> bool:

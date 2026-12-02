@@ -20,6 +20,7 @@ from pydantic import (
     NonNegativeInt,
     PositiveInt,
     PrivateAttr,
+    StrictBool,
     TypeAdapter,
     ValidationError,
     ValidatorFunctionWrapHandler,
@@ -2943,6 +2944,20 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "state cached without turning on `enable_health_check_routing`, so routing is "
             "unaffected. With no health state nothing is hidden. Hiding is presentation-only, a "
             "hidden model can still be called."
+        ),
+    )
+    model_metadata_healthy_only: bool | None = Field(
+        None,
+        description=(
+            "Use only deployments with a fresh, successful background health check for client-facing model metadata. "
+            "Groups without an eligible deployment are omitted. Does not change routing or /v2/model/info."
+        ),
+    )
+    model_group_metadata_healthy_only: Mapping[str, StrictBool] | None = Field(
+        None,
+        description=(
+            "Override model_metadata_healthy_only for named model groups. Keys are configured group names, "
+            "not alias names. A false value preserves all-deployment metadata for that group."
         ),
     )
     return_wildcard_routes: bool | None = Field(

@@ -59,6 +59,7 @@ from litellm.proxy.common_utils.codex_model_translation import (
     tier_price_keys,
 )
 from litellm.proxy.common_utils.codex_version import codex_version_at_least
+from litellm.proxy.common_utils.model_listing_utils import first_deployment_label
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -720,11 +721,15 @@ def upstream_codex_slugs(upstream_body: bytes) -> frozenset[str] | None:
 
 
 def _group_reasoning_efforts(
-    row: ModelInfoResponse, lookup_id: str, registry: RouterRegistry | None, team_id: str | None
+    row: ModelInfoResponse,
+    lookup_id: str,
+    registry: RouterRegistry | None,
+    team_id: str | None,
+    deployments: Sequence[Mapping[str, object]] | None = None,
 ) -> tuple[str, ...] | None:
     if registry is None or not _codex_can_drive(row["id"], row.get("mode")):
         return None
-    group: Final = registry.group(lookup_id, include_hidden=True, team_id=team_id)
+    group: Final = registry.group(lookup_id, include_hidden=True, team_id=team_id, deployments=deployments)
     return group.supported_reasoning_efforts if group is not None else None
 
 
@@ -763,9 +768,33 @@ def _deployment_capabilities(
 
 
 def _catalog_row(
-    row: ModelInfoResponse, lookup_id: str, label_id: str, llm_router: Router | None, team_id: str | None
+    row: ModelInfoResponse,
+    lookup_id: str,
+    label_id: str,
+    llm_router: Router | None,
+    team_id: str | None,
+    deployments: Sequence[Mapping[str, object]] | None = None,
 ) -> CodexCatalogRow:
     registry: Final = llm_router.registry() if llm_router is not None else None
+    if registry is not None and deployments is not None:
+        facts: Final = tuple(registry.deployment_catalog_facts(deployment) for deployment in deployments)
+        upstreams: Final = tuple(fact.upstream for fact in facts if fact.upstream is not None)
+        model, provider = facts[0].upstream or (None, None) if facts else (None, None)
+        return CodexCatalogRow(
+            id=row["id"],
+            mode=row.get("mode"),
+            max_input_tokens=row.get("max_input_tokens"),
+            upstream_model=model,
+            upstream_provider=provider,
+            upstreams=upstreams,
+            display_name=first_deployment_label(deployments, "display_name"),
+            reasoning_effort=_shared_pinned_effort(tuple(fact.pinned_effort for fact in facts)),
+            service_tiers=tuple(fact.service_tiers for fact in facts),
+            supported_reasoning_efforts=_group_reasoning_efforts(row, lookup_id, registry, team_id, deployments),
+            search_tool_support=tuple(fact.search_tool for fact in facts),
+            configured_max_input_tokens=tuple(fact.max_input_tokens for fact in facts),
+            deployment_capabilities=tuple(deployment_capabilities(fact.model_info, lookup_id) for fact in facts),
+        )
     return CodexCatalogRow(
         id=row["id"],
         mode=row.get("mode"),
@@ -799,6 +828,8 @@ def codex_catalog_rows(
     llm_router: Router | None,
     team_id: str | None = None,
     label_entries: Sequence[tuple[str, str]] | None = None,
+    *,
+    deployments: Mapping[str, Sequence[Mapping[str, object]]] = MappingProxyType({}),
 ) -> tuple[CodexCatalogRow, ...]:
     """`rows` joined with the router's configured metadata, looked up by each entry's internal id so
     team-scoped rows resolve the way the Anthropic listing's display names do, a `model_group_alias`
@@ -811,7 +842,12 @@ def codex_catalog_rows(
     label_ids: Final = lookup_ids if label_entries is None else MappingProxyType(dict(label_entries))
     return tuple(
         _catalog_row(
-            row, lookup_ids.get(row["id"], row["id"]), label_ids.get(row["id"], row["id"]), llm_router, team_id
+            row,
+            (lookup_id := lookup_ids.get(row["id"], row["id"])),
+            label_ids.get(row["id"], row["id"]),
+            llm_router,
+            team_id,
+            deployments.get(lookup_id),
         )
         for row in rows
     )
@@ -827,12 +863,13 @@ def codex_model_list_body(
     client_version: str | None = None,
     stock: Mapping[str, CodexStockModel] | None = None,
     instructions: str | None = None,
+    deployments: Mapping[str, Sequence[Mapping[str, object]]] = MappingProxyType({}),
 ) -> str:
     """The `/v1/models?client_version=...` body, logging the models Codex's byte limit left out. `stock` and
     `instructions` are the requesting Codex release's catalog and prompt, the bundled ones when None."""
     byte_limit: Final = codex_catalog_byte_limit(client_version)
     body: Final = codex_models_response_json(
-        codex_catalog_rows(rows, entries, llm_router, team_id, label_entries),
+        codex_catalog_rows(rows, entries, llm_router, team_id, label_entries, deployments=deployments),
         stock=stock,
         instructions=instructions,
         byte_limit=byte_limit,

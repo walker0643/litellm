@@ -14,6 +14,8 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid4
 from litellm.caching.redis_cache import RedisCache
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
 from litellm.proxy.litellm_pre_call_utils import sanitize_for_log
 from litellm.types.llms.openai import ResponsesAPIResponse, ResponsesAPIStatus
 
@@ -349,6 +351,13 @@ class ResponsePollingHandler:
         return True
 
 
+def _polling_provider(deployment: Mapping[str, object]) -> str | None:
+    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    model: Final = params.get("model")
+    provider: Final = params.get("custom_llm_provider")
+    return declared_provider(model if isinstance(model, str) else None, provider if isinstance(provider, str) else None)
+
+
 def should_use_polling_for_request(
     background_mode: bool,
     polling_via_cache_enabled: bool | str | Sequence[str],
@@ -356,6 +365,7 @@ def should_use_polling_for_request(
     model: str,
     llm_router: "Router | None",
     native_background_mode: Sequence[str] | None = None,  # List of models that should use native background mode
+    deployments: Sequence[Mapping[str, object]] | None = None,
 ) -> bool:
     """
     Determine if polling via cache should be used for a request.
@@ -366,6 +376,7 @@ def should_use_polling_for_request(
         redis_cache: Redis cache instance (required for polling)
         model: Model name from the request (e.g., "gpt-5" or "openai/gpt-4o")
         llm_router: LiteLLM router instance for looking up model deployments
+        deployments: When supplied, use only these deployments for provider matching.
         native_background_mode: List of model names that should use native provider
             background mode instead of polling via cache
 
@@ -388,29 +399,21 @@ def should_use_polling_for_request(
     # Check if provider is in the enabled list
     if isinstance(polling_via_cache_enabled, list):
         # First, try to get provider from model string format "provider/model"
-        if "/" in model:
+        if deployments is None and "/" in model:
             provider: Final = model.split("/")[0]
             if provider in polling_via_cache_enabled:
                 return True
         # Otherwise, check ALL deployments for this model_name in router
-        elif llm_router is not None:
+        else:
             try:
-                for deployment_dict in llm_router.registry().deployments(model, source="named") or ():
-                    litellm_params = deployment_dict.get("litellm_params", {})
-
-                    # Check custom_llm_provider first
-                    dep_provider = litellm_params.get("custom_llm_provider")
-
-                    # Then try to extract from model (e.g., "openai/gpt-5")
-                    if not dep_provider:
-                        dep_model = litellm_params.get("model", "")
-                        if "/" in dep_model:
-                            dep_provider = dep_model.split("/")[0]
-
-                    # If ANY deployment's provider matches, enable polling
-                    if dep_provider and dep_provider in polling_via_cache_enabled:
-                        verbose_proxy_logger.debug("Polling enabled for model=%s, provider=%s", model, dep_provider)
-                        return True
+                candidates: Final = (
+                    deployments
+                    if deployments is not None
+                    else (
+                        llm_router.registry().deployments(model, source="named") or () if llm_router is not None else ()
+                    )
+                )
+                return any(_polling_provider(row) in polling_via_cache_enabled for row in candidates)
             except Exception as e:
                 verbose_proxy_logger.debug("Could not resolve provider for model %s: %s", model, e)
 

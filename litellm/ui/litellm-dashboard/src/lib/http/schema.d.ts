@@ -11347,6 +11347,11 @@ export interface paths {
          *           is a direct lookup of one deployment rather than a listing. Hiding is
          *           presentation-only: a hidden model can still be called directly.
          *
+         *     - health_filter_scope: With `healthy_only=true`, use `deployment` to require a fresh successful
+         *       health check for each row, regardless of the group policy. `group` preserves the legacy group
+         *       filter and also filters individual rows for groups that opt into health-aware metadata.
+         *       An explicit deployment filter applies to `litellm_model_id` lookups too.
+         *
          *     Each model in the list response includes `model_info.access_via_team_ids` and
          *     `model_info.direct_access` when the proxy database is connected.
          *
@@ -11608,7 +11613,8 @@ export interface paths {
          * @description Get information about all the deployments on litellm proxy, including config.yaml descriptions (except api key and api base)
          *
          *     - /model_group/info returns all model groups. End users of proxy should use /model_group/info since those models will be used for /chat/completions, /embeddings, etc.
-         *     - /model_group/info?model_group=rerank-english-v3.0 returns all model groups for a specific model group (`model_name` in config.yaml)
+         *     - /model_group/info?model_group=rerank-english-v3.0 returns the matching model group (`model_name` in config.yaml).
+         *     - Groups opted into health-aware metadata are omitted if they have no fresh, healthy deployment. A specific lookup for such a group returns `{"data": []}`.
          *
          *
          *
@@ -11838,6 +11844,9 @@ export interface paths {
          *                     configured (cooldown remains the sole exclusion mechanism).
          *                     Hiding is presentation-only: a hidden model can still be
          *                     called directly.
+         *
+         *     Groups opted into `general_settings.model_metadata_healthy_only` are described using
+         *     only fresh, healthy deployments and omitted when none qualify.
          */
         get: operations["model_list_models_get"];
         put?: never;
@@ -11868,6 +11877,7 @@ export interface paths {
          *     Query parameters mirror `/v1/models` so the same caller context (team
          *     scoping, health filtering, paused deployments) drives both endpoints; the
          *     listing's public id must resolve to the same internal deployment here.
+         *     A group opted into health-aware metadata returns 404 if it has no fresh, healthy deployment.
          */
         get: operations["model_info_models__model_id__get"];
         put?: never;
@@ -23496,6 +23506,11 @@ export interface paths {
          *           is a direct lookup of one deployment rather than a listing. Hiding is
          *           presentation-only: a hidden model can still be called directly.
          *
+         *     - health_filter_scope: With `healthy_only=true`, use `deployment` to require a fresh successful
+         *       health check for each row, regardless of the group policy. `group` preserves the legacy group
+         *       filter and also filters individual rows for groups that opt into health-aware metadata.
+         *       An explicit deployment filter applies to `litellm_model_id` lookups too.
+         *
          *     Each model in the list response includes `model_info.access_via_team_ids` and
          *     `model_info.direct_access` when the proxy database is connected.
          *
@@ -23574,6 +23589,9 @@ export interface paths {
          *                     configured (cooldown remains the sole exclusion mechanism).
          *                     Hiding is presentation-only: a hidden model can still be
          *                     called directly.
+         *
+         *     Groups opted into `general_settings.model_metadata_healthy_only` are described using
+         *     only fresh, healthy deployments and omitted when none qualify.
          */
         get: operations["model_list_v1_models_get"];
         put?: never;
@@ -23604,6 +23622,7 @@ export interface paths {
          *     Query parameters mirror `/v1/models` so the same caller context (team
          *     scoping, health filtering, paused deployments) drives both endpoints; the
          *     listing's public id must resolve to the same internal deployment here.
+         *     A group opted into health-aware metadata returns 404 if it has no fresh, healthy deployment.
          */
         get: operations["model_info_v1_models__model_id__get"];
         put?: never;
@@ -33728,10 +33747,22 @@ export interface components {
              */
             missing_session_id?: ("generate" | "reject" | "omit") | null;
             /**
+             * Model Group Metadata Healthy Only
+             * @description Override model_metadata_healthy_only for named model groups. Keys are configured group names, not alias names. A false value preserves all-deployment metadata for that group.
+             */
+            model_group_metadata_healthy_only?: {
+                [key: string]: boolean;
+            } | null;
+            /**
              * Model List Healthy Only
              * @description When true, `/models`, `/v1/models/{id}` and `/model/info` hide models whose backing deployments are all unhealthy, for every caller, without needing `healthy_only=true` per request. Requires `background_health_checks: true`, and keeps deployment health state cached without turning on `enable_health_check_routing`, so routing is unaffected. With no health state nothing is hidden. Hiding is presentation-only, a hidden model can still be called.
              */
             model_list_healthy_only?: boolean | null;
+            /**
+             * Model Metadata Healthy Only
+             * @description Use only deployments with a fresh, successful background health check for client-facing model metadata. Groups without an eligible deployment are omitted. Does not change routing or /v2/model/info.
+             */
+            model_metadata_healthy_only?: boolean | null;
             /**
              * Otel
              * @description [BETA] OpenTelemetry support - this might change, use with caution.
@@ -74763,6 +74794,7 @@ export interface operations {
                 /** @description Filter models by team ID. Returns models with direct_access=True or teamId in access_via_team_ids */
                 teamId?: string | null;
                 healthy_only?: boolean | null;
+                health_filter_scope?: "group" | "deployment";
             };
             header?: never;
             path?: never;
@@ -91937,6 +91969,7 @@ export interface operations {
                 /** @description Filter models by team ID. Returns models with direct_access=True or teamId in access_via_team_ids */
                 teamId?: string | null;
                 healthy_only?: boolean | null;
+                health_filter_scope?: "group" | "deployment";
             };
             header?: never;
             path?: never;

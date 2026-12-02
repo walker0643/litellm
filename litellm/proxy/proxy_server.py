@@ -113,7 +113,10 @@ from litellm.litellm_core_utils.bug_report import (
     bug_report_notice,
     should_report_bug,
 )
-from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    declared_authenticating_provider,
+    resolve_model_and_provider_for_metadata,
+)
 from litellm.litellm_core_utils.litellm_logging import (
     _init_custom_logger_compatible_class,
     initialize_sentry,
@@ -257,6 +260,7 @@ if TYPE_CHECKING:
     from litellm.proxy.common_utils.key_expiry_alert_manager import KeyExpiryAlertManager
     from litellm.proxy.health_check_utils.shared_health_check_manager import SharedHealthCheckManager
     from litellm.proxy.hooks.mcp_semantic_filter.hook import SemanticToolFilterConfig
+    from litellm.router_api import RouterRegistry
     from litellm.types.proxy.model_listing import ModelInfoResponse
 
     Span = _Span
@@ -606,6 +610,7 @@ from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT, error_bod
 from litellm.proxy.common_utils.fips import enforce_fips_mode, fips_mode_setting
 from litellm.proxy.common_utils.healthy_model_filter import (
     get_hidden_unhealthy_model_names,
+    is_healthy_only_enabled,
     is_healthy_only_listing_default,
 )
 from litellm.proxy.common_utils.hook_cache import HookCache
@@ -639,6 +644,7 @@ from litellm.proxy.common_utils.model_listing_utils import (
     label_entries,
     unlisted_alias_targets,
 )
+from litellm.proxy.common_utils.model_metadata_health import MetadataHealth, MetadataHealthPolicy
 from litellm.proxy.common_utils.openai_endpoint_utils import (
     remove_sensitive_info_from_deployment,
 )
@@ -4708,12 +4714,7 @@ def _write_health_state_to_router_cache(
     Write deployment health states to the router's health state cache
     for health-check-driven routing. No-op if the feature is disabled.
 
-    `model_list_healthy_only` reads the same cache to hide unhealthy models from
-    the listing endpoints, so it also keeps the cache populated. That is a pure
-    write: every routing-time reader is itself gated on
-    `enable_health_check_routing`, and the cooldown/failure bookkeeping below
-    stays behind that flag, so routing is untouched when only the listing filter
-    is on.
+    Model discovery also reads this cache. Only health-check routing records failures.
     """
     from litellm.proxy.health_check import build_deployment_health_states
 
@@ -4724,7 +4725,12 @@ def _write_health_state_to_router_cache(
             return
         router_settings: Final = llm_router.settings()
         health_check_routing_enabled: Final = router_settings.enable_health_check_routing
-        if not health_check_routing_enabled and not is_healthy_only_listing_default(general_settings):
+        settings: Final = general_settings_view()
+        if not (
+            health_check_routing_enabled
+            or is_healthy_only_listing_default(settings)
+            or MetadataHealthPolicy.from_settings(settings).needs_health()
+        ):
             return
 
         # When health_check_ignore_transient_errors is set, treat 429/408
@@ -11087,15 +11093,17 @@ def _pricing_override_stamps(model_info: Mapping[str, object], litellm_params: _
     return MappingProxyType({**own_pricing, PRICING_OVERRIDES_KEY: pricing_override_fields(model_info, own_pricing)})
 
 
-def get_litellm_model_info(model: dict = {}) -> Mapping[str, object]:
+def get_litellm_model_info(model: dict = {}, *, catalog_only: bool = False) -> Mapping[str, object]:
+    from litellm.utils import get_catalog_model_info
+
     model_info: Final = model.get("model_info", {})
     priced_base_model: Final = base_model_for_pricing(model_info.get("base_model"))
     model_to_lookup = model.get("litellm_params", {}).get("model", None)
     try:
         if "azure" in model_to_lookup or priced_base_model:
             model_to_lookup = priced_base_model
-        litellm_model_info: Final = litellm.get_model_info(model_to_lookup)
-        return litellm_model_info
+        lookup: Final = get_catalog_model_info if catalog_only else litellm.get_model_info
+        return lookup(model_to_lookup) if isinstance(model_to_lookup, str) else {}
     except Exception:
         # this should not block returning on /model/info
         # if litellm does not have info on the model it should return {}
@@ -12759,10 +12767,33 @@ class _KeyModelListing:
     rows: "tuple[ModelInfoResponse, ...]"
     entries: tuple[tuple[str, str], ...]
     labels: tuple[tuple[str, str], ...]
+    deployments: Mapping[str, tuple[DeploymentTypedDict, ...]]
+
+
+def _listing_metadata_deployments(
+    entries: Sequence[tuple[str, str]], health: MetadataHealth | None, auth: UserAPIKeyAuth, team_id: str | None
+) -> Mapping[str, tuple[DeploymentTypedDict, ...]]:
+    if health is None or llm_router is None:
+        return MappingProxyType({})
+    registry: Final = llm_router.registry()
+    lookup_ids: Final = dict.fromkeys(lookup_id for _, lookup_id in entries)
+    return MappingProxyType(
+        {
+            name: deployments
+            for name in lookup_ids
+            if (deployments := health.deployments(registry, name, team_id, admin=user_api_key_has_admin_view(auth)))
+            is not None
+        }
+    )
 
 
 def _listed_model_info(
-    response_id: str, lookup_id: str, include_metadata: bool, fallback_type: str | None, team_id: str | None
+    response_id: str,
+    lookup_id: str,
+    include_metadata: bool,
+    fallback_type: str | None,
+    team_id: str | None,
+    deployments: Sequence[DeploymentTypedDict] | None,
 ) -> "ModelInfoResponse":
     from litellm.proxy.utils import create_model_info_response
 
@@ -12773,6 +12804,7 @@ def _listed_model_info(
         fallback_type=fallback_type,
         llm_router=llm_router,
         team_id=team_id,
+        deployments=deployments,
     )
     model_info["id"] = response_id
     return model_info
@@ -12790,6 +12822,7 @@ async def _key_model_listing(
     include_metadata: bool = False,
     fallback_type: str | None = None,
     offered_model_names: Sequence[str] = (),
+    metadata_health: MetadataHealth | None = None,
 ) -> _KeyModelListing:
     from litellm.proxy.utils import get_available_models_for_user
 
@@ -12831,15 +12864,38 @@ async def _key_model_listing(
         )
         if entry[0] not in verdict.hid
     )
+    return _build_model_listing(
+        entries,
+        label_entries(listed_entries, entries),
+        user_api_key_dict,
+        team_id or user_api_key_dict.team_id,
+        include_metadata,
+        fallback_type,
+        metadata_health,
+    )
+
+
+def _build_model_listing(
+    entries: Sequence[tuple[str, str]],
+    labels: tuple[tuple[str, str], ...],
+    auth: UserAPIKeyAuth,
+    team_id: str | None,
+    include_metadata: bool,
+    fallback_type: str | None,
+    health: MetadataHealth | None,
+) -> _KeyModelListing:
+    deployments: Final = _listing_metadata_deployments(entries, health, auth, team_id)
+    available: Final = tuple(entry for entry in entries if deployments.get(entry[1]) != ())
     return _KeyModelListing(
         rows=tuple(
             _listed_model_info(
-                response_id, lookup_id, include_metadata, fallback_type, team_id or user_api_key_dict.team_id
+                response_id, lookup_id, include_metadata, fallback_type, team_id, deployments.get(lookup_id)
             )
-            for response_id, lookup_id in entries
+            for response_id, lookup_id in available
         ),
-        entries=entries,
-        labels=label_entries(listed_entries, entries),
+        entries=available,
+        labels=labels,
+        deployments=deployments,
     )
 
 
@@ -12869,9 +12925,16 @@ async def codex_catalog_rows_for_key(user_api_key_dict: UserAPIKeyAuth) -> tuple
         user_api_key_dict,
         await request_caller_aliases(user_api_key_dict),
         await _listing_hidden_names(None),
+        metadata_health=await MetadataHealth.read(general_settings_view(), llm_router),
     )
     return await asyncio.to_thread(
-        codex_catalog_rows, listing.rows, listing.entries, llm_router, user_api_key_dict.team_id, listing.labels
+        codex_catalog_rows,
+        listing.rows,
+        listing.entries,
+        llm_router,
+        user_api_key_dict.team_id,
+        listing.labels,
+        deployments=listing.deployments,
     )
 
 
@@ -12928,6 +12991,9 @@ async def model_list(
                     configured (cooldown remains the sole exclusion mechanism).
                     Hiding is presentation-only: a hidden model can still be
                     called directly.
+
+    Groups opted into `general_settings.model_metadata_healthy_only` are described using
+    only fresh, healthy deployments and omitted when none qualify.
     """
     global llm_model_list, general_settings, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
 
@@ -12942,8 +13008,6 @@ async def model_list(
     from litellm.proxy.management_endpoints.common_utils import (
         user_has_admin_privileges,
     )
-    from litellm.proxy.utils import create_model_info_response
-    from litellm.types.proxy.model_listing import ModelInfoResponse
 
     http_request: Final = cast(Request | None, request)  # cast-ok: in-process callers pass no request
     wants_anthropic_format: Final = (
@@ -12978,6 +13042,7 @@ async def model_list(
         )
 
     hidden_names: Final = await _listing_hidden_names(healthy_only)
+    metadata_health: Final = await MetadataHealth.read(settings, llm_router)
 
     # If scope=expand and user has admin privileges, return all proxy models
     if should_expand_scope:
@@ -13021,23 +13086,20 @@ async def model_list(
         # Surface the public team name by default; legacy internal keys via flag.
         # The internal routing key drives the metadata/fallback lookup, while the
         # public name is what the client sees as the model id.
-        model_data = []
-        admin_entries: Final = await _entries_kept_by_listing_callbacks(
+        offered_entries: Final = await _entries_kept_by_listing_callbacks(
             TeamModelNameTranslator.listing_entries(all_models, llm_router, settings), user_api_key_dict
         )
-        for response_id, lookup_id in admin_entries:
-            model_info = create_model_info_response(
-                model_id=lookup_id,
-                provider="openai",
-                include_metadata=include_metadata or False,
-                fallback_type=fallback_type,
-                llm_router=llm_router,
-                team_id=team_id or user_api_key_dict.team_id,
-            )
-            model_info["id"] = response_id
-            model_data.append(model_info)
-
-        admin_listing: Final = cast(Sequence[ModelInfoResponse], model_data)  # cast-ok: rows built above
+        expanded: Final = _build_model_listing(
+            offered_entries,
+            offered_entries,
+            user_api_key_dict,
+            effective_team_id,
+            include_metadata or False,
+            fallback_type,
+            metadata_health,
+        )
+        admin_listing: Final = expanded.rows
+        admin_entries: Final = expanded.entries
         if client_version is not None:
             admin_codex_stock: Final = await codex_catalog_source.stock(client_version)
             return Response(
@@ -13050,6 +13112,7 @@ async def model_list(
                     client_version=client_version,
                     stock=admin_codex_stock.models,
                     instructions=admin_codex_stock.instructions,
+                    deployments=expanded.deployments,
                 ),
                 media_type="application/json",
             )
@@ -13057,9 +13120,13 @@ async def model_list(
         if wants_anthropic_format:
             return create_anthropic_model_list_response(
                 admin_listing,
-                display_names=configured_display_names(admin_entries, llm_router),
+                display_names=configured_display_names(admin_entries, llm_router, deployments=expanded.deployments),
                 descriptions=configured_descriptions(
-                    admin_entries, llm_router, team_id=effective_team_id, include_all_teams=effective_team_id is None
+                    admin_entries,
+                    llm_router,
+                    team_id=effective_team_id,
+                    include_all_teams=effective_team_id is None,
+                    eligible_deployments=expanded.deployments,
                 ),
                 listed_ids=claude_code_view_ids(
                     admin_listing,
@@ -13069,7 +13136,7 @@ async def model_list(
             )
 
         return dict(
-            data=model_data,
+            data=list(admin_listing),
             object="list",
         )
 
@@ -13083,6 +13150,7 @@ async def model_list(
         include_wildcard_routes=include_wildcard_routes,
         include_metadata=include_metadata or False,
         fallback_type=fallback_type,
+        metadata_health=metadata_health,
     )
     listing: Final = key_listing.rows
     entries: Final = key_listing.entries
@@ -13100,6 +13168,7 @@ async def model_list(
                 client_version=client_version,
                 stock=codex_stock.models,
                 instructions=codex_stock.instructions,
+                deployments=key_listing.deployments,
             ),
             media_type="application/json",
         )
@@ -13107,12 +13176,13 @@ async def model_list(
     if wants_anthropic_format:
         return create_anthropic_model_list_response(
             listing,
-            display_names=configured_display_names(labels, llm_router),
+            display_names=configured_display_names(labels, llm_router, deployments=key_listing.deployments),
             descriptions=configured_descriptions(
                 labels,
                 llm_router,
                 team_id=effective_team_id,
                 include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
+                eligible_deployments=key_listing.deployments,
             ),
             listed_ids=claude_code_view_ids(
                 listing,
@@ -13156,6 +13226,7 @@ async def model_info(
     Query parameters mirror `/v1/models` so the same caller context (team
     scoping, health filtering, paused deployments) drives both endpoints; the
     listing's public id must resolve to the same internal deployment here.
+    A group opted into health-aware metadata returns 404 if it has no fresh, healthy deployment.
     """
     global llm_model_list, general_settings, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
 
@@ -13240,15 +13311,32 @@ async def model_info(
         raise HTTPException(status_code=500, detail="Router not initialized")
 
     registry: Final = llm_router.registry()
-    deployment: Final = registry.deployments(registry.resolve(resolved_model_id), source="first_in_group")
-    if deployment is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Model '{model_id}' not found in router configuration",
+    metadata_health: Final = await MetadataHealth.read(settings, llm_router)
+    caller_team_id: Final = team_id or user_api_key_dict.team_id
+    eligible: Final = (
+        metadata_health.deployments(
+            registry,
+            resolved_model_id,
+            caller_team_id,
+            admin=user_api_key_has_admin_view(user_api_key_dict),
+            include_undiscoverable=resolved_model_id in undiscoverable_names,
         )
+        if metadata_health is not None
+        else None
+    )
+    if eligible == ():
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' has no healthy deployment")
 
-    # Use the actual litellm model from the deployment to get provider info
-    _, provider, _, _ = litellm.get_llm_provider(model=deployment.litellm_params.model)
+    if eligible is None:
+        deployment: Final = registry.deployments(registry.resolve(resolved_model_id), source="first_in_group")
+        if deployment is None:
+            raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found in router configuration")
+        _, provider, _, _ = litellm.get_llm_provider(model=deployment.litellm_params.model)
+    else:
+        params: Final = LiteLLM_Params.model_validate(eligible[0]["litellm_params"])
+        _, provider = resolve_model_and_provider_for_metadata(
+            params.model, custom_llm_provider=params.custom_llm_provider
+        )
 
     response: Final = create_model_info_response(
         model_id=resolved_model_id,
@@ -13256,7 +13344,8 @@ async def model_info(
         include_metadata=False,
         fallback_type=None,
         llm_router=llm_router,
-        team_id=team_id or user_api_key_dict.team_id,
+        team_id=caller_team_id,
+        deployments=eligible,
     )
     response_id: Final = model_id if aliased_model_id else internal_to_public.get(resolved_model_id, model_id)
     return {**response, "id": response_id}
@@ -17494,6 +17583,8 @@ def _enrich_model_info_with_litellm_data(
     debug: bool = False,
     llm_router: Router | None = None,
     caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY,
+    *,
+    catalog_only: bool = False,
 ) -> dict[str, object]:
     """
     Enrich a model dictionary with litellm model info (pricing, context window, etc.)
@@ -17504,6 +17595,7 @@ def _enrich_model_info_with_litellm_data(
         debug: Whether to include debug information like openai_client
         llm_router: Optional router instance for debug info
         caller_aliases: The caller's alias maps, applied before deciding which model a wildcard row prices as
+        catalog_only: Use local metadata without querying the provider.
 
     Returns:
         Enriched model dictionary with sensitive info removed
@@ -17541,10 +17633,10 @@ def _enrich_model_info_with_litellm_data(
     litellm_model_info: Final[Mapping[str, object]] = (
         MappingProxyType({})
         if isinstance(priced_as, RoutedElsewhere)
-        else get_litellm_model_info(model=priced_model)
+        else get_litellm_model_info(model=priced_model, catalog_only=catalog_only)
         or (
             model_info_cost_map_entry(priced_litellm_model)
-            if isinstance(priced_litellm_model, str)
+            if not catalog_only and isinstance(priced_litellm_model, str)
             else MappingProxyType({})
         )
     )
@@ -19203,10 +19295,12 @@ def _translate_model_name_for_response(model: dict) -> dict[str, object]:
 
 
 def _get_proxy_model_info(
-    model: dict[str, object], caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY
+    model: dict[str, object], caller_aliases: CallerAliases = GLOBAL_ALIASES_ONLY, *, catalog_only: bool = False
 ) -> dict[str, object]:
     return _translate_model_name_for_response(
-        _enrich_model_info_with_litellm_data(model=model, llm_router=llm_router, caller_aliases=caller_aliases)
+        _enrich_model_info_with_litellm_data(
+            model=model, llm_router=llm_router, caller_aliases=caller_aliases, catalog_only=catalog_only
+        )
     )
 
 
@@ -19239,6 +19333,7 @@ async def model_info_v1(
         description="Filter models by team ID. Returns models with direct_access=True or teamId in access_via_team_ids",
     ),
     healthy_only: bool | None = False,
+    health_filter_scope: Literal["group", "deployment"] = "group",
 ):
     """
     Provides more info about each model in /models, including config.yaml descriptions (except api key and api base)
@@ -19259,6 +19354,11 @@ async def model_info_v1(
           unfiltered (fail open). Ignored when `litellm_model_id` is passed, since that
           is a direct lookup of one deployment rather than a listing. Hiding is
           presentation-only: a hidden model can still be called directly.
+
+    - health_filter_scope: With `healthy_only=true`, use `deployment` to require a fresh successful
+      health check for each row, regardless of the group policy. `group` preserves the legacy group
+      filter and also filters individual rows for groups that opt into health-aware metadata.
+      An explicit deployment filter applies to `litellm_model_id` lookups too.
 
     Each model in the list response includes `model_info.access_via_team_ids` and
     `model_info.direct_access` when the proxy database is connected.
@@ -19336,6 +19436,14 @@ async def model_info_v1(
             detail={"error": CommonProxyErrors.db_not_connected_error.value},
         )
 
+    settings: Final = general_settings_view()
+    deployment_scope: Final = healthy_only is True and health_filter_scope == "deployment"
+    metadata_health: Final = (
+        await MetadataHealth.read(settings, llm_router, force=deployment_scope)
+        if deployment_scope or (litellm_model_id is None and is_healthy_only_enabled(healthy_only, settings))
+        else None
+    )
+
     if litellm_model_id is not None:
         # user is trying to get specific model from litellm router
         deployment_info: Final = llm_router.registry().deployment(litellm_model_id)
@@ -19357,6 +19465,7 @@ async def model_info_v1(
         _deployment_info_dict = _get_proxy_model_info(
             model=deployment_info.model_dump(exclude_none=True),
             caller_aliases=await request_caller_aliases(user_api_key_dict),
+            **({"catalog_only": True} if deployment_scope else {}),
         )
         single_model_list: list[dict] = [_deployment_info_dict]
         if prisma_client is not None:
@@ -19376,7 +19485,9 @@ async def model_info_v1(
                     llm_router=llm_router,
                     user_api_key_dict=user_api_key_dict,
                 )
-        return _model_info_json_response(single_model_list)
+        return _model_info_json_response(
+            single_model_list if metadata_health is None else tuple(filter(metadata_health.eligible, single_model_list))
+        )
 
     # Return router deployments (same source as /v2/model/info), not wildcard-
     # expanded model names from get_complete_model_list(). Team-scoped rows
@@ -19384,9 +19495,8 @@ async def model_info_v1(
     # when v1 resolved models only via public model_name strings.
     registry: Final = llm_router.registry()
     router_rows: Final[Sequence[object]] = copy.deepcopy(registry.all())
-    all_models: list[dict] = list(map(_LITELLM_PARAMS_COPY.validate_python, router_rows))
     alias_models: Final = copy.deepcopy(registry.deployments(source="alias"))
-    all_models.extend(alias_models)
+    configured_rows: Final = list(map(_LITELLM_PARAMS_COPY.validate_python, (*router_rows, *alias_models)))
 
     allowed_model_names: Final = await _get_v1_model_info_allowed_model_names_with_access_groups(
         user_api_key_dict=user_api_key_dict,
@@ -19399,7 +19509,7 @@ async def model_info_v1(
     all_models = await run_model_listing(
         partial(
             expand_wildcard_deployments_for_model_info,
-            all_models,
+            configured_rows,
             llm_router,
             allowed_model_names=allowed_model_names,
         )
@@ -19434,12 +19544,30 @@ async def model_info_v1(
     if include_team_models:
         all_models = _filter_models_to_user_accessible(all_models)
 
+    eligible_rows: Final = (
+        all_models
+        if metadata_health is None
+        else [
+            row
+            for row in all_models
+            if not _metadata_policy_applies(row, metadata_health, registry) or metadata_health.eligible(row)
+        ]
+    )
     caller_aliases: Final = await request_caller_aliases(user_api_key_dict)
     all_models = [
         _translate_model_name_for_response(
-            _enrich_model_info_with_litellm_data(model=model, llm_router=llm_router, caller_aliases=caller_aliases)
+            _enrich_model_info_with_litellm_data(
+                model=model,
+                llm_router=llm_router,
+                caller_aliases=caller_aliases,
+                **(
+                    {"catalog_only": True}
+                    if metadata_health is not None and _metadata_policy_applies(model, metadata_health, registry)
+                    else {}
+                ),
+            )
         )
-        for model in all_models
+        for model in eligible_rows
     ]
 
     if teamId is not None and teamId.strip():
@@ -19451,10 +19579,14 @@ async def model_info_v1(
             user_api_key_dict=user_api_key_dict,
         )
 
-    hidden_names: Final = await get_hidden_unhealthy_model_names(
-        healthy_only=healthy_only,
-        general_settings=general_settings,
-        llm_router=llm_router,
+    hidden_names: Final = (
+        set[str]()
+        if deployment_scope
+        else await get_hidden_unhealthy_model_names(
+            healthy_only=healthy_only,
+            general_settings=settings,
+            llm_router=llm_router,
+        )
     )
     servable_rows: Final = discoverable_rows(
         (model for model in all_models if model.get("model_name") not in hidden_names),
@@ -19470,6 +19602,18 @@ async def model_info_v1(
 
     verbose_proxy_logger.debug("all_models: %s", visible_models)
     return _model_info_json_response(visible_models)
+
+
+def _metadata_policy_applies(model: Mapping[str, object], health: MetadataHealth, registry: "RouterRegistry") -> bool:
+    name: Final = model.get("model_name")
+    if isinstance(name, str) and health.group_enabled(registry, name):
+        return True
+    info: Final = as_str_mapping(model.get("model_info")) or {}
+    deployment_id: Final = info.get("id")
+    configured: Final = registry.deployment_dict(deployment_id) if isinstance(deployment_id, str) else None
+    source: Final = as_str_mapping(configured)
+    source_name: Final = source.get("model_name") if source is not None else None
+    return isinstance(source_name, str) and health.group_enabled(registry, source_name)
 
 
 @router.get(
@@ -19521,7 +19665,13 @@ async def model_deprecations(
 
 
 def get_model_group_info(
-    llm_router: Router, all_models_str: Sequence[str], model_group: str | None, team_id: str | None = None
+    llm_router: Router,
+    all_models_str: Sequence[str],
+    model_group: str | None,
+    team_id: str | None = None,
+    *,
+    metadata_health: MetadataHealth | None = None,
+    admin: bool = False,
 ) -> list[ModelGroupInfoProxy]:
     from litellm.proxy.response_polling.polling_handler import should_use_polling_for_request
 
@@ -19534,6 +19684,9 @@ def get_model_group_info(
         if model_group is not None and model_group != model:
             continue
 
+        deployments = metadata_health.deployments(registry, model, team_id, admin=admin) if metadata_health else None
+        if deployments == ():
+            continue
         supports_background_chat = should_use_polling_for_request(
             background_mode=True,
             polling_via_cache_enabled=polling_via_cache_enabled,
@@ -19541,8 +19694,13 @@ def get_model_group_info(
             model=model,
             llm_router=llm_router,
             native_background_mode=native_background_mode,
+            deployments=deployments,
         )
-        _model_group_info = registry.group(model, team_id=team_id)
+        _model_group_info = (
+            registry.group(model, team_id=team_id)
+            if deployments is None
+            else registry.group(model, team_id=team_id, deployments=deployments)
+        )
 
         if _model_group_info is not None:
             model_groups.append(
@@ -19551,7 +19709,9 @@ def get_model_group_info(
                         **_model_group_info.model_dump(),
                         "supports_background_chat": supports_background_chat,
                         **model_group_custom_fields(
-                            registry.deployments(
+                            deployments
+                            if deployments is not None
+                            else registry.deployments(
                                 resolve_model_group_alias(registry.aliases(), model) or model,
                                 source="routed_group",
                                 team_id=team_id,
@@ -19560,7 +19720,7 @@ def get_model_group_info(
                     }
                 )
             )
-        else:
+        elif deployments is None:
             model_group_info = ModelGroupInfoProxy(
                 model_group=model,
                 providers=[],
@@ -19593,7 +19753,8 @@ async def model_group_info(
     Get information about all the deployments on litellm proxy, including config.yaml descriptions (except api key and api base)
 
     - /model_group/info returns all model groups. End users of proxy should use /model_group/info since those models will be used for /chat/completions, /embeddings, etc.
-    - /model_group/info?model_group=rerank-english-v3.0 returns all model groups for a specific model group (`model_name` in config.yaml)
+    - /model_group/info?model_group=rerank-english-v3.0 returns the matching model group (`model_name` in config.yaml).
+    - Groups opted into health-aware metadata are omitted if they have no fresh, healthy deployment. A specific lookup for such a group returns `{"data": []}`.
 
 
 
@@ -19836,26 +19997,23 @@ async def model_group_info(
         if (model_group is None or entry[0] == model_group) and entry[0] not in verdict.hid
     )
     lookup_ids: Final = tuple(dict.fromkeys(lookup_id for _, lookup_id in requested_entries))
-    groups_by_lookup_id: Final = MappingProxyType(
-        dict(
-            zip(
-                lookup_ids,
-                get_model_group_info(
-                    llm_router=llm_router,
-                    all_models_str=lookup_ids,
-                    model_group=None,
-                    team_id=user_api_key_dict.team_id,
-                ),
-                strict=True,
-            )
-        )
+    metadata_health: Final = await MetadataHealth.read(general_settings_view(), llm_router)
+    groups: Final = get_model_group_info(
+        llm_router=llm_router,
+        all_models_str=lookup_ids,
+        model_group=None,
+        team_id=user_api_key_dict.team_id,
+        metadata_health=metadata_health,
+        admin=is_proxy_admin,
     )
+    groups_by_lookup_id: Final = MappingProxyType({group.model_group: group for group in groups})
 
     return {
         "data": [
             *(
                 _model_group_row_listed_as(groups_by_lookup_id[lookup_id], listed_name, lookup_id)
                 for listed_name, lookup_id in requested_entries
+                if lookup_id in groups_by_lookup_id
             ),
             *(group for group in agent_groups if group.model_group not in verdict.hidden),
         ]

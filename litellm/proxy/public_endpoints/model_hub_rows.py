@@ -8,6 +8,7 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.proxy._types import PassThroughGenericEndpoint
+from litellm.proxy.common_utils.model_metadata_health import MetadataHealth
 from litellm.types.proxy.management_endpoints.model_management_endpoints import ModelGroupInfoProxy
 
 PASS_THROUGH_MODE: Final = "passthrough"
@@ -57,9 +58,10 @@ def _serving_pass_through_endpoints() -> Iterator[PassThroughGenericEndpoint]:
             continue
 
 
-def _published_model_group_rows() -> tuple[ModelGroupRow, ...] | None:
+async def _published_model_group_rows() -> tuple[ModelGroupRow, ...] | None:
     """None when there is no router, which differs from a router that publishes nothing."""
     from litellm.proxy.proxy_server import (
+        general_settings_view,
         get_model_group_info,
         llm_router,
     )
@@ -68,19 +70,21 @@ def _published_model_group_rows() -> tuple[ModelGroupRow, ...] | None:
         return None
     if litellm.public_model_groups is None:
         return ()
-    return tuple(
-        ModelGroupRow(info=info)
-        for info in get_model_group_info(
-            llm_router=llm_router, all_models_str=litellm.public_model_groups, model_group=None
-        )
+    health: Final = await MetadataHealth.read(general_settings_view(), llm_router)
+    groups: Final = get_model_group_info(
+        llm_router=llm_router,
+        all_models_str=litellm.public_model_groups,
+        model_group=None,
+        metadata_health=health,
     )
+    return tuple(ModelGroupRow(info=info) for info in groups)
 
 
-def published_hub_rows() -> tuple[HubRow, ...] | NoModelsConfigured:
+async def published_hub_rows() -> tuple[HubRow, ...] | NoModelsConfigured:
     pass_through_rows: Final = tuple(
         pass_through_row(endpoint) for endpoint in _serving_pass_through_endpoints() if endpoint.show_in_model_hub
     )
-    model_group_rows: Final = _published_model_group_rows()
+    model_group_rows: Final = await _published_model_group_rows()
     if model_group_rows is None and not pass_through_rows:
         return NoModelsConfigured()
     return (*(model_group_rows or ()), *pass_through_rows)

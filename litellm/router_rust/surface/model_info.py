@@ -71,7 +71,7 @@ from litellm.types.router import (
 )
 from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_fields
 from litellm.types.utils import ModelInfo as ModelMapInfo
-from litellm.utils import get_utc_datetime, is_generalized_model_info
+from litellm.utils import get_catalog_model_info, get_utc_datetime, is_generalized_model_info
 
 if TYPE_CHECKING:
     from litellm.router_rust.surface.registry import GroupCounters
@@ -167,8 +167,8 @@ def _widest_limit(model_infos: Sequence[Mapping[str, object]], field: str) -> in
     return max(limits) if limits else None
 
 
-def _operator_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
-    """``_operator_max_input_tokens``: the deployment's own limit, skipping one a saved
+def operator_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
+    """The deployment's own limit, skipping one a saved
     ``/model/info`` response copied from the cost map."""
     model_info: Final = _configured_model_info(deployment)
     catalog_key: Final = model_info.get(COST_MAP_LOOKUP_KEY)
@@ -209,8 +209,9 @@ class _GroupBuild:
     """One group-info merge as the host answers it: the deployments it reads, each one's validated
     params once its first lookup builds them, and the group built from the first deployment."""
 
-    model_list: "Sequence[dict[str, Any]]"  # mutable-ok: the stored entries, read only
+    model_list: Sequence[Mapping[str, object]]
     team_id: str | None
+    catalog_only: bool
     # Filled as the lookups arrive.
     params: dict[int, LiteLLM_Params] = dataclasses.field(default_factory=dict)  # mutable-ok: see above
     info: ModelGroupInfo | None = None
@@ -310,7 +311,12 @@ class HostModelInfo:
         return [{**DeploymentTypedDict(**m), "model_name": model_name} for m in matches]  # pyright: ignore[reportCallIssue]  # a stored entry
 
     def _core_get_model_group_info(
-        self, model_group: str, *, include_hidden: bool = False, team_id: str | None = None
+        self,
+        model_group: str,
+        *,
+        include_hidden: bool = False,
+        team_id: str | None = None,
+        deployments: Sequence[Mapping[str, object]] | None = None,
     ) -> ModelGroupInfo | None:
         """
         For a given model group name, return the combined model info
@@ -336,15 +342,24 @@ class HostModelInfo:
                 model_group=_router_model_group,
                 user_facing_model_group_name=model_group,
                 team_id=team_id,
+                deployments=deployments,
             )
 
         ## Check if actual model
         return self._set_model_group_info(
-            model_group=model_group, user_facing_model_group_name=model_group, team_id=team_id
+            model_group=model_group,
+            user_facing_model_group_name=model_group,
+            team_id=team_id,
+            deployments=deployments,
         )
 
     def _set_model_group_info(
-        self, model_group: str, user_facing_model_group_name: str, team_id: str | None = None
+        self,
+        model_group: str,
+        user_facing_model_group_name: str,
+        team_id: str | None = None,
+        *,
+        deployments: Sequence[Mapping[str, object]] | None = None,
     ) -> ModelGroupInfo | None:
         """
         For a given model group name, return the combined model info
@@ -361,7 +376,9 @@ class HostModelInfo:
         serves_team_deployments: Final = team_id is not None and bool(
             self._team_deployments_named(team_id, model_group)
         )
-        model_list: Final = self._core_get_model_list_of_routed_group(model_group, team_id)
+        model_list: Final = (
+            self._core_get_model_list_of_routed_group(model_group, team_id) if deployments is None else deployments
+        )
         description: Final[str | None] = next(
             (d for d in (_configured_model_info(m).get("description") for m in model_list) if isinstance(d, str)),
             None,
@@ -373,7 +390,7 @@ class HostModelInfo:
             and self._core_pattern_router.route(model_group) is not None
         )
         wire: Final = _Wire()
-        group: Final = _GroupBuild(model_list=model_list, team_id=team_id)
+        group: Final = _GroupBuild(model_list=model_list, team_id=team_id, catalog_only=deployments is not None)
         call: Final = self._core_handle().model_group_info(
             {
                 "model_group": model_group,
@@ -398,7 +415,7 @@ class HostModelInfo:
         match step["lookup"]:
             case "group_params":
                 index: Final = int(str(step["index"]))
-                litellm_params: Final = LiteLLM_Params(**group.model_list[index]["litellm_params"])
+                litellm_params: Final = LiteLLM_Params.model_validate(group.model_list[index]["litellm_params"])
                 group.params[index] = litellm_params  # rebind-ok: the merge's state, which each lookup advances
                 return {
                     "model": litellm_params.model,
@@ -423,7 +440,7 @@ class HostModelInfo:
                     group.params[int(str(step["index"]))].model,
                     model_info,
                     resolve_vertex_location_for_cost(
-                        llm_provider, deployment.get("litellm_params"), None, litellm_model
+                        llm_provider, as_str_mapping(deployment.get("litellm_params")), None, litellm_model
                     ),
                 )
                 if pricing is not None and pricing not in group.pricing:
@@ -459,13 +476,15 @@ class HostModelInfo:
         provider; with no model info, the provider's supported params."""
         model: Final = group.model_list[index]
         litellm_params: Final = group.params[index]
-        model_info_dict: Final = model.get("model_info", {})
+        model_info_dict: Final = as_str_mapping(model.get("model_info")) or {}
         model_info: object
         try:
             model_id: Final = model_info_dict.get("id", None)
             model_info = (  # rebind-ok: one branch binds it
-                self._core_get_deployment_model_info(model_id=model_id, model_name=litellm_params.model)
-                if model_id is not None
+                self._core_get_deployment_model_info(
+                    model_id=model_id, model_name=litellm_params.model, catalog_only=group.catalog_only
+                )
+                if isinstance(model_id, str)
                 else None
             )
         except Exception:  # noqa: BLE001  # ported as the core writes it
@@ -612,7 +631,9 @@ class HostModelInfo:
             merged[key] = user_model_info[key]
         return merged  # pyright: ignore[reportReturnType]  # the merged map, as the core builds it
 
-    def _core_get_deployment_model_info(self, model_id: str, model_name: str) -> ModelInfo | None:
+    def _core_get_deployment_model_info(
+        self, model_id: str, model_name: str, *, catalog_only: bool = False
+    ) -> ModelInfo | None:
         """
         For a given model id, return the model info
 
@@ -624,7 +645,9 @@ class HostModelInfo:
         """
         wire: Final = _Wire()
         call: Final = self._core_handle().deployment_model_info(model_id, wire.to_wire(model_name))
-        done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire, model=model_name))
+        done: Final = _drive_model_info(
+            call, partial(self._answer_model_info_lookup, wire=wire, model=model_name, catalog_only=catalog_only)
+        )
         return wire.from_wire(done["info"])  # pyright: ignore[reportReturnType]  # the merged map, as the core builds it
 
     def _routed_wildcard_model(self, deployment_id: object, team_id: object, received_model_name: str) -> str | None:
@@ -639,11 +662,13 @@ class HostModelInfo:
             None,
         )
 
-    def _answer_model_info_lookup(self, step: Mapping[str, object], wire: "_Wire", model: str | None = None) -> object:
+    def _answer_model_info_lookup(
+        self, step: Mapping[str, object], wire: "_Wire", model: str | None = None, *, catalog_only: bool = False
+    ) -> object:
         """One cost-map lookup of a model-info merge, answered from this process."""
         match step["lookup"]:
             case "model_info":
-                return self._model_info_row(wire.from_wire(step["model"]), wire, step)
+                return self._model_info_row(wire.from_wire(step["model"]), wire, step, catalog_only=catalog_only)
             case "cost_entry":
                 key: Final = str(step["key"])
                 model_cost: Final = litellm.model_cost if step["process"] else self._host.dynamic().model_cost
@@ -659,13 +684,17 @@ class HostModelInfo:
             case other:
                 raise ValueError(f"router-core asked an unknown model-info lookup {other!r}")
 
-    def _model_info_row(self, model: object, wire: "_Wire", step: Mapping[str, object]) -> object:
+    def _model_info_row(
+        self, model: object, wire: "_Wire", step: Mapping[str, object], *, catalog_only: bool = False
+    ) -> object:
         """``get_model_info(model=...)`` as a lookup answers it: the row, ``{"failed": True}`` when a
         tolerated lookup raises, and for an exact lookup whether a generalization rule made it."""
         # The base model's own window is read through the process host, as the Python router reads it.
         host: Final = python_host if step["exact"] else self._host
         try:
-            row: Final = host.invoke("get_model_info")(model=model)
+            row: Final = (
+                get_catalog_model_info(str(model)) if catalog_only else host.invoke("get_model_info")(model=model)
+            )
         except Exception:  # noqa: BLE001  # get_model_info raises ModelNotMappedError or a bare Exception for an unmapped model
             if step["tolerate"]:
                 return {"failed": True}
@@ -711,7 +740,11 @@ class HostModelInfo:
         return MappingProxyType({})
 
     def _core_get_model_listing_info(
-        self, model_name: str, team_id: str | None = None
+        self,
+        model_name: str,
+        team_id: str | None = None,
+        *,
+        deployments: Sequence[Mapping[str, object]] | None = None,
     ) -> DeploymentModelListingInfo | None:
         """
         Return what the concrete deployments behind model_name contribute to its
@@ -734,11 +767,11 @@ class HostModelInfo:
 
         router-core combines the deployments (``router-core/src/group_info.rs``).
         """
-        deployments: Final = self._core_deployments_named(model_name)
-        if not deployments:
-            return self._core_get_wildcard_listing_info(model_name, team_id)
+        rows: Final = self._core_deployments_named(model_name) if deployments is None else deployments
+        if not rows:
+            return self._core_get_wildcard_listing_info(model_name, team_id) if deployments is None else None
         wire: Final = _Wire()
-        call: Final = self._core_handle().model_listing_info([wire.to_wire(deployment) for deployment in deployments])
+        call: Final = self._core_handle().model_listing_info([wire.to_wire(deployment) for deployment in rows])
         done: Final = _drive_model_info(call, partial(self._answer_model_info_lookup, wire=wire))
         listing: Final = as_str_mapping(done["value"]) or {}
         return DeploymentModelListingInfo(
@@ -871,7 +904,7 @@ class HostModelInfo:
         Returns an empty tuple for wildcard-expanded or unknown names.
         """
         return tuple(
-            _operator_max_input_tokens(deployment) for deployment in self._routable_deployments(model_name, team_id)
+            operator_max_input_tokens(deployment) for deployment in self._routable_deployments(model_name, team_id)
         )
 
     def _group_usage_counters(self, model_group: str) -> tuple[tuple[UsageCounter, ...], ...] | None:

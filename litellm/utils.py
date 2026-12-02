@@ -7476,6 +7476,14 @@ def _first_registered_match(
     return next(matches, (None, None))
 
 
+def _first_catalog_match(
+    candidates: Sequence[str], provider: str | None
+) -> tuple[str | None, dict[str, object] | None]:  # mutable-ok: the existing builder consumes a detached row
+    catalog: Final = catalog_with_runtime_registrations()
+    entries: Final = ((key, dict(row)) for key in candidates if (row := catalog.get(key)) is not None)
+    return next(((key, row) for key, row in entries if _check_provider_match(row, provider)), (None, None))
+
+
 def _model_cost_lookup_order(
     model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
 ) -> tuple[str, ...]:
@@ -7763,6 +7771,7 @@ def _look_up_model_info(
     *,
     catalog_only: bool = False,
     preserve_unset_costs: bool = False,
+    exclude_deployment_registrations: bool = False,
 ) -> ModelInfoBase | FailedLookup[ModelInfoBase]:
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 
@@ -7854,8 +7863,11 @@ def _look_up_model_info(
                and strip it. Tried last so no model that already resolves through 1-6 can change.
             """
 
-            lookup: Final = _first_registered_match(
-                _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
+            candidates: Final = _model_cost_lookup_order(model, potential_model_names)
+            lookup: Final = (
+                _first_catalog_match(candidates, model_cost_custom_llm_provider)
+                if exclude_deployment_registrations
+                else _first_registered_match(candidates, model_cost_custom_llm_provider)
             )
             key: str | None = lookup[0]
             _model_info: dict[str, Any] | None = lookup[1]
@@ -8261,6 +8273,8 @@ def _build_model_info(
     custom_llm_provider: str | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    *,
+    catalog_only: bool = False,
 ) -> ModelInfo | FailedLookup[ModelInfo]:
     supported_openai_params = litellm.get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider)
 
@@ -8269,6 +8283,8 @@ def _build_model_info(
         custom_llm_provider=custom_llm_provider,
         api_base=api_base,
         api_key=api_key,
+        catalog_only=catalog_only,
+        exclude_deployment_registrations=catalog_only,
     )
     _model_info: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
 
@@ -8283,6 +8299,12 @@ def _build_model_info(
 
     model_info: Final = ModelInfo(**_model_info, supported_openai_params=supported_openai_params)
     return FailedLookup(model_info) if isinstance(looked_up, FailedLookup) else model_info
+
+
+@VersionCached
+def get_catalog_model_info(model: str) -> ModelInfo:
+    info: Final = _build_model_info(model, catalog_only=True)
+    return info.value if isinstance(info, FailedLookup) else info
 
 
 def looks_up_model_info_at_runtime(model: str | None, custom_llm_provider: str | None) -> bool:

@@ -524,6 +524,8 @@ class _RegistryHost(Protocol):
 
     def _core_team_model_has_alternatives(self, deployment_id: str) -> bool: ...
 
+    def deployment_catalog_facts(self, deployment: Mapping[str, object]) -> "DeploymentCatalogFacts": ...
+
     def _core_get_routable_upstream_model(self, model_name: str, team_id: str | None = None) -> str | None: ...
 
     def _core_get_routable_upstream_provider(self, model_name: str, team_id: str | None = None) -> str | None: ...
@@ -531,7 +533,12 @@ class _RegistryHost(Protocol):
     def _core_get_search_tool_support(self, model_name: str, team_id: str | None = None) -> tuple[bool | None, ...]: ...
 
     def _core_get_model_group_info(
-        self, model_group: str, *, include_hidden: bool = False, team_id: str | None = None
+        self,
+        model_group: str,
+        *,
+        include_hidden: bool = False,
+        team_id: str | None = None,
+        deployments: Sequence[Mapping[str, object]] | None = None,
     ) -> "ModelGroupInfo | None": ...
 
     def _core_cached_model_group_info(self, model_group: str) -> "ModelGroupInfo | None": ...
@@ -555,7 +562,11 @@ class _RegistryHost(Protocol):
     def _core_get_configured_token_limits(self, model_name: str) -> tuple[int | None, int | None]: ...
 
     def _core_get_model_listing_info(
-        self, model_name: str, team_id: str | None = None
+        self,
+        model_name: str,
+        team_id: str | None = None,
+        *,
+        deployments: Sequence[Mapping[str, object]] | None = None,
     ) -> "DeploymentModelListingInfo | None": ...
 
     def get_routing_group(self, model_name: str) -> "RoutingGroup | None": ...
@@ -581,6 +592,16 @@ class _RegistryHost(Protocol):
     def _core_decryptable_reasoning(
         self, model_group: str, request_input: Sequence[object], targets: "Sequence[Deployment]"
     ) -> tuple[object, ...]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class DeploymentCatalogFacts:
+    upstream: tuple[str, str | None] | None
+    search_tool: bool | None
+    pinned_effort: object
+    service_tiers: object
+    max_input_tokens: int | None
+    model_info: "ModelMapInfo | None"
 
 
 class RouterRegistry:
@@ -615,6 +636,9 @@ class RouterRegistry:
     ) -> "UntypedDict | None":  # a mutable list/dict, as before: Router._core_get_model_info's type, the live dict
         """The deployment as its model_list dict (was ``get_model_info``)."""
         return self._router._core_get_model_info(id=id)
+
+    def deployment_catalog_facts(self, deployment: Mapping[str, object]) -> DeploymentCatalogFacts:
+        return self._router.deployment_catalog_facts(deployment)
 
     def deployment_model_info(self, id: str, model_name: str, *, cached: bool = False) -> "ModelMapInfo | None":
         """
@@ -1172,7 +1196,18 @@ class RouterRegistry:
         self,
         name: str,
         *,
-        field: Literal["info", "cached_info"] = "info",
+        field: Literal["info"] = "info",
+        include_hidden: bool = False,
+        team_id: str | None = None,
+        deployments: Sequence[Mapping[str, object]] | None = None,
+    ) -> "ModelGroupInfo | None": ...
+
+    @overload
+    def group(
+        self,
+        name: str,
+        *,
+        field: Literal["cached_info"],
         include_hidden: bool = False,
         team_id: str | None = None,
     ) -> "ModelGroupInfo | None": ...
@@ -1235,6 +1270,7 @@ class RouterRegistry:
         field: Literal["listing_info"],
         include_hidden: bool = False,
         team_id: str | None = None,
+        deployments: Sequence[Mapping[str, object]] | None = None,
     ) -> "DeploymentModelListingInfo | None": ...
 
     def group(
@@ -1244,9 +1280,12 @@ class RouterRegistry:
         field: GroupField = "info",
         include_hidden: bool = False,
         team_id: str | None = None,
+        deployments: Sequence[Mapping[str, object]] | None = None,
     ) -> "ModelGroupInfo | DeploymentModelListingInfo | tuple[int | None, ...] | tuple[object, ...] | str | None":
         """
         What the router knows about a model group. ``field``:
+
+        ``deployments`` lets ``info`` and ``listing_info`` summarize an already scoped subset.
 
         - ``info``: the group's merged model info (was ``get_model_group_info``)
         - ``cached_info``: (was ``cached_model_group_info``)
@@ -1260,7 +1299,9 @@ class RouterRegistry:
         """
         r: Final = self._router
         if field == "info":
-            return r._core_get_model_group_info(name, include_hidden=include_hidden, team_id=team_id)
+            return r._core_get_model_group_info(
+                name, include_hidden=include_hidden, team_id=team_id, deployments=deployments
+            )
         if field == "cached_info":
             return r._core_cached_model_group_info(name)
         if field == "display_name":
@@ -1278,7 +1319,7 @@ class RouterRegistry:
         if field == "token_limits":
             return r._core_get_configured_token_limits(name)
         if field == "listing_info":
-            return r._core_get_model_listing_info(name, team_id=team_id)
+            return r._core_get_model_listing_info(name, team_id=team_id, deployments=deployments)
         raise ValueError(f"unknown group field {field!r}")
 
     def routing_groups(self) -> "dict[str, RoutingGroup]":  # mutable-ok: the routing_groups attribute, the live dict

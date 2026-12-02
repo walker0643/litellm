@@ -106,10 +106,10 @@ from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import RouterUsage, RouterUsageStore, UsageCounter
 from litellm.responses.bridge_check import keep_registered_mode
-from litellm.router_api import RouterRegistry, deployment_id
+from litellm.router_api import DeploymentCatalogFacts, RouterRegistry, deployment_id
 from litellm.router_rust.invoke.shaping import ROUTER_CLIENTS_TARGET
 from litellm.router_rust.surface.indexes import HostedIndexes
-from litellm.router_rust.surface.model_info import HostModelInfo
+from litellm.router_rust.surface.model_info import HostModelInfo, operator_max_input_tokens
 from litellm.router_rust.surface.model_list import HostedModelList
 from litellm.router_rust.surface.replay import live_registries
 from litellm.router_strategy.auto_router.auto_router_model_naming import classify_strategy_router_model
@@ -2471,11 +2471,25 @@ class HostRegistry(HostModelInfo):
             for deployment in self._routable_deployments(model_name, team_id)
         )
 
-    def _routable_deployment_model_info(self, deployment: Mapping[str, object]) -> "ModelMapInfo | None":
+    def deployment_catalog_facts(self, deployment: Mapping[str, object]) -> DeploymentCatalogFacts:
+        return DeploymentCatalogFacts(
+            upstream=_declared_upstream(_params_of(deployment)),
+            search_tool=_search_tool_support(deployment),
+            pinned_effort=_params_of(deployment).get("reasoning_effort"),
+            service_tiers=_model_info_of(deployment).get("service_tiers"),
+            max_input_tokens=operator_max_input_tokens(deployment),
+            model_info=self._routable_deployment_model_info(deployment, catalog_only=True),
+        )
+
+    def _routable_deployment_model_info(
+        self, deployment: Mapping[str, object], *, catalog_only: bool = False
+    ) -> "ModelMapInfo | None":
         deployment_id: Final = _model_info_of(deployment).get("id")
         model: Final = _params_of(deployment).get("model")
         if not isinstance(deployment_id, str) or not isinstance(model, str):
             return None
+        if catalog_only:
+            return self._core_get_deployment_model_info(deployment_id, model, catalog_only=True)
         return self._core_cached_deployment_model_info(deployment_id, model)
 
     def _core_map_team_model(
