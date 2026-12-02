@@ -386,6 +386,8 @@ fn router(settings: &RouterSettings) -> impl Iterator<Item = Box<str>> + '_ {
         enable_weighted_failover: _,
         enable_cross_model_group_collision_check: _,
         enable_health_check_routing: _,
+        health_check_failure_policy: _,
+        model_group_health_policies: _,
         fallback_on_unsupported_params: _,
         enable_tag_filtering,
         optional_pre_call_checks,

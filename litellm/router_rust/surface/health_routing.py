@@ -11,11 +11,14 @@ The rules are the Python router core's, ported (never imported).
 import dataclasses
 from collections.abc import Collection, Mapping, Sequence
 from itertools import chain
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
+
+from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.router_utils.health_state_cache import DeploymentHealthCache
-from litellm.types.router import AllowedFailsPolicy
+from litellm.types.router import AllowedFailsPolicy, HealthCheckFailurePolicy
 
 if TYPE_CHECKING:
     from litellm.redis.stores.deployment_health import DeploymentHealthStore
@@ -45,6 +48,11 @@ def _staleness(threshold: object) -> float:
     return float(given or (DEFAULT_HEALTH_CHECK_INTERVAL * DEFAULT_HEALTH_CHECK_STALENESS_MULTIPLIER))
 
 
+HEALTH_POLICY_SETTINGS: Final = frozenset({"health_check_failure_policy", "model_group_health_policies"})
+_POLICY: Final[TypeAdapter[HealthCheckFailurePolicy]] = TypeAdapter(HealthCheckFailurePolicy)
+_GROUP_POLICIES: Final = TypeAdapter(Mapping[str, HealthCheckFailurePolicy])
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class HealthRouting:
     """The health-check routing settings, as the constructor resolves them."""
@@ -53,6 +61,10 @@ class HealthRouting:
     health_check_staleness: float = 600.0
     health_check_ignore_transient_errors: bool = False
     background_health_check_model_groups: frozenset[str] | None = None
+    health_check_failure_policy: HealthCheckFailurePolicy = "fail_open"
+    model_group_health_policies: Mapping[str, HealthCheckFailurePolicy] = dataclasses.field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
     @classmethod
     def of(cls, config: "RouterConfig") -> "HealthRouting":
@@ -62,6 +74,18 @@ class HealthRouting:
             health_check_staleness=_staleness(config.get("health_check_staleness_threshold")),
             health_check_ignore_transient_errors=bool(config.get("health_check_ignore_transient_errors")),
             background_health_check_model_groups=frozenset(groups) if groups is not None else None,  # pyright: ignore[reportArgumentType, reportUnknownArgumentType]  # any iterable of names, as the Python core takes it
+        ).with_policies({name: config.get(name) for name in HEALTH_POLICY_SETTINGS if name in config.arguments})
+
+    def with_policies(self, values: Mapping[str, object]) -> "HealthRouting":
+        group_policies: Final = values.get("model_group_health_policies", self.model_group_health_policies)
+        return dataclasses.replace(
+            self,
+            health_check_failure_policy=_POLICY.validate_python(
+                values.get("health_check_failure_policy", self.health_check_failure_policy)
+            ),
+            model_group_health_policies=MappingProxyType(
+                _GROUP_POLICIES.validate_python(group_policies) if group_policies is not None else {}
+            ),
         )
 
     def static_document(self) -> Mapping[str, object]:
@@ -69,6 +93,8 @@ class HealthRouting:
         return {
             "enable_health_check_routing": True if self.enable_health_check_routing else None,
             "health_check_staleness_threshold": self.health_check_staleness,
+            "health_check_failure_policy": self.health_check_failure_policy,
+            "model_group_health_policies": dict(self.model_group_health_policies),
             # Only a string can name a model group, so anything else in scope matches nothing.
             "background_health_check_model_groups": sorted(name for name in groups if isinstance(name, str))  # pyright: ignore[reportUnnecessaryIsInstance]  # `of` keeps any iterable the constructor was given
             if groups is not None

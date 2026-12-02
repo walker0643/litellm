@@ -491,13 +491,16 @@ impl Router {
             request,
         )?;
         let routed = call
-            .pre_routed(PreRoute {
-                op,
-                request,
-                name: &request.model,
-                fallback_depth: 0,
-                retry: 0,
-            })
+            .pre_routed(
+                &snapshot.settings,
+                PreRoute {
+                    op,
+                    request,
+                    name: &request.model,
+                    fallback_depth: 0,
+                    retry: 0,
+                },
+            )
             .await?;
         let name = match routed {
             PreRouted::Model(name) | PreRouted::Bound { model: name, .. } => name,

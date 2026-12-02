@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use litellm_router_types::RoutingStrategy;
+use litellm_router_types::{HealthCheckFailurePolicy, RoutingStrategy};
 
 use crate::{
     config::{
@@ -32,6 +32,8 @@ pub struct Settings {
     pub routing_plugins: bool,
     pub callback_filters: bool,
     pub enable_health_check_routing: bool,
+    pub health_check_failure_policy: HealthCheckFailurePolicy,
+    pub model_group_health_policies: Arc<BTreeMap<String, HealthCheckFailurePolicy>>,
     pub health_check_staleness: Duration,
     pub background_health_check_model_groups: Option<Arc<[String]>>,
     pub enable_weighted_failover: bool,
@@ -68,6 +70,8 @@ impl Settings {
             routing_plugins: config.routing_plugins,
             callback_filters: config.callback_filters,
             enable_health_check_routing: config.enable_health_check_routing,
+            health_check_failure_policy: config.health_check_failure_policy,
+            model_group_health_policies: Arc::new(config.model_group_health_policies.clone()),
             health_check_staleness: config
                 .health_check_staleness_threshold
                 .map_or(DEFAULT_HEALTH_CHECK_STALENESS, seconds),

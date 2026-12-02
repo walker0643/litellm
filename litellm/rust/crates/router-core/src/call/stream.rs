@@ -397,9 +397,23 @@ impl<H: RouterHost> Call<'_, H> {
             chain: &mut chain,
         };
         let target = &level.target;
-        let (healthy_deployments, all) = self
+        let counted = self
             .select_candidates(snapshot, op, request, &target.group, &counting())
-            .await
+            .await;
+        let counted = match counted {
+            Err(error) if error.health_check_unavailable() => {
+                return Err(Spent {
+                    failed: Failed {
+                        routed: target.routed.clone(),
+                        ..error.into()
+                    },
+                    committed_budget: origin.committed_budget,
+                    provider_refused_window: level.chain.provider_refused_window,
+                });
+            }
+            counted => counted,
+        };
+        let (healthy_deployments, all) = counted
             .map(|c| {
                 let (healthy, all) = (
                     retry_deployment_count(&c, c.healthy.len()),
@@ -473,7 +487,7 @@ impl<H: RouterHost> Call<'_, H> {
                 }
                 Err(failed) => failed,
             };
-            if ends_call(&failed.error) {
+            if ends_call(&failed.error) || failed.error.health_check_unavailable() {
                 return Err(Spent {
                     failed,
                     committed_budget,

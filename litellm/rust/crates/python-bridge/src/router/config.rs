@@ -37,6 +37,8 @@ const STATIC_KEYS: &[&str] = &[
     "routing_plugins",
     "callback_filters",
     "enable_health_check_routing",
+    "health_check_failure_policy",
+    "model_group_health_policies",
     "health_check_staleness_threshold",
     "background_health_check_model_groups",
     "enable_weighted_failover",

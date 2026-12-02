@@ -4007,7 +4007,7 @@ class ComplexityRouter(CustomLogger):
         rather than negative, so it reads as capacity: absent information must never decide the
         verdict.
         """
-        from litellm.exceptions import BadRequestError
+        from litellm.exceptions import BadRequestError, NoHealthyDeploymentsError
         from litellm.types.router import RouterErrors, RouterRateLimitError, RouterRateLimitErrorBasic
 
         probe_kwargs: Final = dict(request_kwargs)
@@ -4021,7 +4021,7 @@ class ComplexityRouter(CustomLogger):
                 parent_otel_span=get_parent_otel_span_from_kwargs(request_kwargs),
                 health_check_probe=True,
             )
-        except (RouterRateLimitError, RouterRateLimitErrorBasic, BadRequestError) as exc:
+        except (RouterRateLimitError, RouterRateLimitErrorBasic, BadRequestError, NoHealthyDeploymentsError) as exc:
             verbose_router_logger.debug("health probe unavailable model=%s error=%s", model_name, type(exc).__name__)
             return False
         except Exception as exc:  # noqa: BLE001  # a speculative eligibility read must fail open on unknown faults

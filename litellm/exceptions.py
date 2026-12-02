@@ -890,6 +890,13 @@ class ServiceUnavailableError(openai.APIStatusError):
         return _message
 
 
+class NoHealthyDeploymentsError(ServiceUnavailableError):
+    def __init__(self, message: str, model: str) -> None:
+        super().__init__(message=message, llm_provider="", model=model)
+        self.code = "no_healthy_deployments"
+        self.type = "service_unavailable"
+
+
 class BadGatewayError(openai.APIStatusError):
     response: httpx.Response  # pyright: ignore[reportIncompatibleVariableOverride]  # LiteLLM constructs an HTTPX response
     request: httpx.Request  # pyright: ignore[reportIncompatibleVariableOverride]  # LiteLLM constructs an HTTPX request

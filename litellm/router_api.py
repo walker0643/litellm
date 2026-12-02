@@ -85,6 +85,7 @@ if TYPE_CHECKING:
         FallbackBudgetCheck,
         FallbackRateLimitCheck,
         GuardrailTypedDict,
+        HealthCheckFailurePolicy,
         ModelGroupInfo,
         PreRoutingHookResponse,
         RouterGeneralSettings,
@@ -293,6 +294,8 @@ ROUTER_INIT_ARGS: Final[tuple[str, ...]] = (
     "auto_router_capability_limit",
     "session_affinity_repin_on_failover",
     "enable_cross_model_group_collision_check",
+    "health_check_failure_policy",
+    "model_group_health_policies",
 )
 
 
@@ -1427,6 +1430,8 @@ SETTING_FIELDS: Final[tuple[str, ...]] = (
     "disable_cooldowns",
     "enable_pre_call_checks",
     "enable_health_check_routing",
+    "health_check_failure_policy",
+    "model_group_health_policies",
     "health_check_ignore_transient_errors",
     "background_health_check_model_groups",
     "enable_tag_filtering",
@@ -1499,6 +1504,8 @@ class RouterSettings:
     enable_pre_call_checks: bool = None  # pyright: ignore[reportAssignmentType]  # unset only when built directly (see above)
     enable_health_check_routing: bool = None  # pyright: ignore[reportAssignmentType]  # unset only when built directly (see above)
     health_check_ignore_transient_errors: bool = None  # pyright: ignore[reportAssignmentType]  # unset only when built directly (see above)
+    health_check_failure_policy: "HealthCheckFailurePolicy | None" = None
+    model_group_health_policies: "Mapping[str, HealthCheckFailurePolicy] | None" = None
     background_health_check_model_groups: frozenset[str] | None = None
     enable_tag_filtering: bool = None  # pyright: ignore[reportAssignmentType]  # unset only when built directly (see above)
     tag_filtering_match_any: bool = None  # pyright: ignore[reportAssignmentType]  # unset only when built directly (see above)

@@ -10,7 +10,7 @@ mod value;
 pub use litellm_params::{ExtraParams, LitellmParams};
 pub use model_entry::{ModelEntry, SpecialModel};
 pub use router_redis::RouterRedis;
-pub use router_settings::{OptionalPreCallCheck, RouterSettings};
+pub use router_settings::{HealthCheckFailurePolicy, OptionalPreCallCheck, RouterSettings};
 pub use routing::{RoutingGroupSpec, RoutingStrategy};
 pub use secret_pointer::holds_secret_pointer;
 pub use value::Spelled;

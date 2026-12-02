@@ -79,6 +79,8 @@ RUNTIME_UPDATABLE_ROUTER_SETTINGS: Final[frozenset[str]] = frozenset(
         "fallbacks",
         "context_window_fallbacks",
         "content_policy_fallbacks",
+        "health_check_failure_policy",
+        "model_group_health_policies",
         "retry_policy",
         "model_group_retry_policy",
         "model_group_alias",

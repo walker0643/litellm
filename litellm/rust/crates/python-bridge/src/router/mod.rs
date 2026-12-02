@@ -49,6 +49,8 @@ enum ErrorKind {
     UnknownModel,
     #[strum(serialize = "no_healthy_deployments")]
     NoHealthyDeployments,
+    #[strum(serialize = "health_check_unavailable")]
+    HealthCheckUnavailable,
     #[strum(serialize = "attempt")]
     Attempt,
     #[strum(serialize = "cache")]
@@ -101,6 +103,7 @@ impl From<&Error> for ErrorKind {
             Error::Config(_) => Self::Config,
             Error::UnknownModel { .. } => Self::UnknownModel,
             Error::NoHealthyDeployments { .. } => Self::NoHealthyDeployments,
+            Error::HealthCheckUnavailable { .. } => Self::HealthCheckUnavailable,
             Error::Attempt { .. } | Error::Refused(_) => Self::Attempt,
             Error::Cache(_) => Self::Cache,
             Error::Retired => Self::Retired,
@@ -1461,6 +1464,7 @@ fn error_items(dict: &Bound<'_, PyDict>, error: &Error) -> PyResult<()> {
             dict.set_item("error_detail", message)
         }
         Error::OnlyMarkers { model }
+        | Error::HealthCheckUnavailable { model }
         | Error::UnknownModel { model }
         | Error::NoPassThroughDeployments { model }
         | Error::PtuReserved { model }

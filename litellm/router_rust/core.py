@@ -202,6 +202,7 @@ from litellm.router_rust.surface.health import (
     logged_call,
 )
 from litellm.router_rust.surface.health_routing import (
+    HEALTH_POLICY_SETTINGS,
     HealthRouting,
     failover_document,
     fully_unhealthy_model_names,
@@ -429,6 +430,7 @@ _SERVED_ARGUMENTS: Final = frozenset(
         # Health-check routing and the failover flags (litellm/router_rust/surface/health_routing.py).
         "enable_health_check_routing",
         "health_check_staleness_threshold",
+        *HEALTH_POLICY_SETTINGS,
         "health_check_ignore_transient_errors",
         "background_health_check_model_groups",
         "enable_weighted_failover",
@@ -475,6 +477,7 @@ _STATIC_SETTINGS: Final = frozenset(
         "retry_after",
         "timeout",
         "enable_pre_call_checks",
+        *HEALTH_POLICY_SETTINGS,
     }
 )
 _DYNAMIC_SETTINGS: Final = frozenset(
@@ -915,6 +918,8 @@ class Resolved:
             raise RustCoreUnsupported(f"the Rust router core does not serve the setting(s) {', '.join(unserved)} yet")
         updates: Final[dict[str, object]] = {}  # mutable-ok: built here, then applied once
         for name, value in values.items():
+            if name in HEALTH_POLICY_SETTINGS:
+                continue
             if name in {"model_group_alias", "default_litellm_params"}:
                 updates[name] = MappingProxyType(dict(as_str_mapping(value) or {}))
             elif name in _NUMBER_SETTINGS:
@@ -946,6 +951,9 @@ class Resolved:
         return dataclasses.replace(
             self,
             **updates,
+            health_routing=self.health_routing.with_policies(values)
+            if HEALTH_POLICY_SETTINGS.intersection(values)
+            else self.health_routing,
             assigned=self.assigned | frozenset(values),
             given=MappingProxyType({**self.given, **kept}),
         )  # pyright: ignore[reportArgumentType]  # each value converted to its field's type above
@@ -2115,6 +2123,8 @@ class RustCore(
             disable_cooldowns=r.read("disable_cooldowns"),  # pyright: ignore[reportArgumentType]  # the value as given, as the Python core stores it
             enable_pre_call_checks=r.enable_pre_call_checks,
             enable_health_check_routing=r.health_routing.enable_health_check_routing,
+            health_check_failure_policy=r.health_routing.health_check_failure_policy,
+            model_group_health_policies=r.health_routing.model_group_health_policies,
             enable_tag_filtering=r.read("enable_tag_filtering"),  # pyright: ignore[reportArgumentType]  # the value as given, as the Python core stores it
             tag_filtering_match_any=r.read("tag_filtering_match_any"),  # pyright: ignore[reportArgumentType]  # the value as given, as the Python core stores it
             tag_routing_prefix=r.read("tag_routing_prefix"),  # pyright: ignore[reportArgumentType]  # the value as given, as the Python core stores it
@@ -2316,7 +2326,9 @@ class RustCore(
                 previous.changed(values, frozenset(given)),
                 routing_groups_input=groups_input if "routing_groups" in values else previous.routing_groups_input,
             )
-            static_changed: Final = bool(_STATIC_SETTINGS & set(values))
+            static_changed: Final = bool((_STATIC_SETTINGS - HEALTH_POLICY_SETTINGS).intersection(values)) or (
+                previous.health_routing != resolved.health_routing
+            )
             self._resolved = resolved
             if set(values) & set(SETTING_FIELDS):
                 self._settings = None  # the snapshot holds settings fields, not the plain attributes
@@ -3385,6 +3397,8 @@ class RustCore(
         try:
             await await_all(driver.outcomes.take_pending())
             if step["kind"] == "failed":
+                if step.get("error_kind") == "health_check_unavailable":
+                    return driver.failed(step)
                 return (
                     driver.last_error if driver.last_error is not None and not driver.raises_stream_origin else failure
                 )
@@ -4021,6 +4035,9 @@ class RustCore(
         refused: Final = selection_refusal(step, model, request or {})
         if refused is not None:
             return refused
+        if kind == "health_check_unavailable":
+            unavailable_model: Final = str(step.get("error_model") or model)
+            return litellm_exceptions.NoHealthyDeploymentsError(str(step["error"]), unavailable_model)
         if kind == "paused":
             # The message names the deployment's litellm model, not the id that was asked for; the
             # default deployment's copy is named by the requested name.
@@ -6187,7 +6204,9 @@ class _Driver:
     def _explanation(self, primary: BaseException, model: str, failed_hop: BaseException | None = None) -> str:
         """What ``async_function_with_fallbacks_common_utils`` appends to the error it re-raises
         under ``expose_router_debug_in_errors``, from the resolved settings and what the call did."""
-        if _answered_without_an_image(primary):
+        from litellm.exceptions import NoHealthyDeploymentsError
+
+        if isinstance(primary, NoHealthyDeploymentsError) or _answered_without_an_image(primary):
             return ""
         import litellm.exceptions as litellm_exceptions
         from litellm.router_utils.fallback_event_handlers import (

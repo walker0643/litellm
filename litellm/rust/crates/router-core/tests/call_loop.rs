@@ -58,6 +58,7 @@ struct ScriptedHost {
     pre_call_facts: PreCallFacts,
     callback_filter_runs: Mutex<usize>,
     text_only_ids: &'static [&'static str],
+    health_during_retry: Option<HashMap<String, HealthState>>,
 }
 
 impl ScriptedHost {
@@ -342,7 +343,11 @@ impl RouterHost for ScriptedHost {
         self.refuses_dict_targets && !targets.is_empty()
     }
 
-    async fn sleep(&self, _duration: Duration) {}
+    async fn sleep(&self, _duration: Duration) {
+        if let Some(states) = &self.health_during_retry {
+            self.cache.inner.set_health_states(states.clone());
+        }
+    }
 
     fn observe(&self, event: &RouterEvent) {
         self.events.lock().push(event.clone());
@@ -5431,6 +5436,218 @@ async fn a_listed_pass_through_pick_names_the_group_an_alias_resolves_to(config:
         refused,
         Error::NoPassThroughDeployments { model } if model == "primary"
     ));
+}
+
+const HEALTH_NOW: u64 = 1_000;
+
+fn checked_health(is_healthy: bool, age: u64) -> HealthState {
+    HealthState {
+        is_healthy,
+        timestamp: (HEALTH_NOW - age) as f64,
+    }
+}
+
+fn health_router(
+    config: RouterConfig,
+    dynamic: Value,
+    host: ScriptedHost,
+    states: impl IntoIterator<Item = (&'static str, HealthState)>,
+) -> Hosted {
+    let router = Router::builder(config, serde_json::from_value(dynamic).unwrap())
+        .clock(Arc::new(StoppedClock(HEALTH_NOW)))
+        .randomness(Arc::new(SeededRandomness::new(7)))
+        .build()
+        .unwrap();
+    host.cache.inner.set_health_states(
+        states
+            .into_iter()
+            .map(|(id, state)| (id.to_owned(), state))
+            .collect(),
+    );
+    Hosted {
+        router,
+        host: Arc::new(host),
+    }
+}
+
+#[fixture]
+fn fail_closed(config: RouterConfig) -> RouterConfig {
+    RouterConfig {
+        enable_health_check_routing: true,
+        health_check_failure_policy: litellm_router_types::HealthCheckFailurePolicy::FailClosed,
+        health_check_staleness_threshold: Some(60.0),
+        ..config
+    }
+}
+
+#[rstest]
+#[case::unknown(None)]
+#[case::unhealthy(Some(checked_health(false, 0)))]
+#[case::stale_positive(Some(checked_health(true, 60)))]
+#[case::stale_negative(Some(checked_health(false, 60)))]
+#[tokio::test]
+async fn fail_closed_requires_fresh_positive_health(
+    fail_closed: RouterConfig,
+    #[case] state: Option<HealthState>,
+    #[values("primary", "a1", "openai/a")] target: &str,
+) {
+    let router = health_router(
+        fail_closed,
+        json!({"num_retries": 2}),
+        ScriptedHost::default(),
+        state
+            .into_iter()
+            .flat_map(|state| [("a1", state.clone()), ("a2", state)]),
+    );
+    let raised = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                passthrough_on_no_deployment: true,
+                ..request_for(target)
+            },
+        )
+        .await;
+    assert!(
+        matches!(raised, Err(Error::HealthCheckUnavailable { .. })),
+        "{raised:?}"
+    );
+    assert!(router.host.selected().is_empty());
+    assert_eq!(router.host.retries(), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn disabling_health_routing_leaves_the_unhealthy_group_available(fail_closed: RouterConfig) {
+    let router = health_router(
+        RouterConfig {
+            enable_health_check_routing: false,
+            ..fail_closed
+        },
+        json!({}),
+        ScriptedHost::default(),
+        [
+            ("a1", checked_health(false, 0)),
+            ("a2", checked_health(false, 0)),
+        ],
+    );
+    assert!(
+        router
+            .call(Op::from("acompletion"), request())
+            .await
+            .is_ok()
+    );
+    assert_eq!(router.host.selected().len(), 1);
+}
+
+#[rstest]
+#[case::strict_backup(false, false)]
+#[case::fail_open_override(false, true)]
+#[case::healthy_backup(true, false)]
+#[tokio::test]
+async fn explicit_fallbacks_use_their_own_health_policy(
+    mut fail_closed: RouterConfig,
+    #[case] backup_healthy: bool,
+    #[case] override_open: bool,
+) {
+    if override_open {
+        fail_closed.model_group_health_policies.insert(
+            "backup".to_owned(),
+            litellm_router_types::HealthCheckFailurePolicy::FailOpen,
+        );
+    }
+    let router = health_router(
+        fail_closed,
+        json!({"fallbacks": [{"primary": ["backup"]}]}),
+        ScriptedHost::default(),
+        [
+            ("a1", checked_health(false, 0)),
+            ("b1", checked_health(backup_healthy, 0)),
+        ],
+    );
+    let result = router.call(Op::from("acompletion"), request()).await;
+    if backup_healthy || override_open {
+        assert_eq!(result.unwrap().deployment_id, "b1");
+        assert_eq!(router.host.selected(), ["b1"]);
+    } else {
+        assert!(
+            matches!(result, Err(Error::HealthCheckUnavailable { model }) if model == "primary")
+        );
+        assert!(router.host.selected().is_empty());
+    }
+}
+
+#[rstest]
+#[case::next_deployment_healthy(true)]
+#[case::no_deployment_healthy(false)]
+#[tokio::test]
+async fn retries_use_new_health_data_even_with_cooldown_bypass(
+    mut fail_closed: RouterConfig,
+    #[case] next_healthy: bool,
+) {
+    fail_closed.allowed_fails_policy = Some(Default::default());
+    fail_closed.retry_policy =
+        Some(serde_json::from_value(json!({"InternalServerErrorRetries": 2})).unwrap());
+    let host = ScriptedHost {
+        health_during_retry: Some(HashMap::from([
+            ("a1".to_owned(), checked_health(false, 0)),
+            ("a2".to_owned(), checked_health(next_healthy, 0)),
+        ])),
+        ..ScriptedHost::failing("primary", vec![server_error()])
+    };
+    host.cache.hold_cooldown("a1", HEALTH_NOW as f64, 30.0);
+    host.cache.hold_cooldown("a2", HEALTH_NOW as f64, 30.0);
+    let router = health_router(
+        fail_closed,
+        json!({"num_retries": 2}),
+        host,
+        [
+            ("a1", checked_health(true, 0)),
+            ("a2", checked_health(false, 0)),
+        ],
+    );
+    let result = router.call(Op::from("acompletion"), request()).await;
+    if next_healthy {
+        assert_eq!(result.unwrap().deployment_id, "a2");
+        assert_eq!(router.host.selected(), ["a1", "a2"]);
+    } else {
+        assert!(
+            matches!(result, Err(Error::HealthCheckUnavailable { .. })),
+            "{result:?}"
+        );
+        assert_eq!(router.host.selected(), ["a1"]);
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn health_loss_before_stream_retry_prevents_another_upstream_attempt(
+    fail_closed: RouterConfig,
+) {
+    let router = health_router(
+        fail_closed,
+        json!({"num_retries": 2}),
+        ScriptedHost {
+            deferred: true,
+            ..ScriptedHost::default()
+        },
+        [("a1", checked_health(true, 0))],
+    );
+    let op = Op::from("acompletion");
+    let stream = router.call(op.clone(), request()).await.unwrap();
+    router
+        .host
+        .cache
+        .inner
+        .set_health_states(HashMap::from([("a1".to_owned(), checked_health(false, 0))]));
+    let result = router
+        .retry_stream(op, request(), stream.origin, server_error())
+        .await;
+    assert!(
+        matches!(result, Err(Error::HealthCheckUnavailable { .. })),
+        "{result:?}"
+    );
+    assert_eq!(router.host.selected(), ["a1"]);
 }
 
 struct StoppedClock(u64);

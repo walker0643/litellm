@@ -9,8 +9,11 @@ use std::{
     time::UNIX_EPOCH,
 };
 
+use litellm_router_types::HealthCheckFailurePolicy;
+
 use crate::{
     cache::{HealthState, RouterCache},
+    error::Error,
     health::Health,
     registry::Deployment,
     settings::Settings,
@@ -38,48 +41,115 @@ pub enum WhenAllUnhealthy {
     Nothing,
 }
 
+impl Settings {
+    pub(crate) fn requires_fresh_health(&self, deployment: &Deployment) -> bool {
+        self.enable_health_check_routing
+            && self
+                .background_health_check_model_groups
+                .as_deref()
+                .is_none_or(|groups| groups.contains(&deployment.model_name))
+            && self
+                .model_group_health_policies
+                .get(&deployment.model_name)
+                .copied()
+                .unwrap_or(self.health_check_failure_policy)
+                == HealthCheckFailurePolicy::FailClosed
+    }
+}
+
 impl<C: RouterCache> Health<'_, C> {
-    /// The deployments the background health checks have not marked unhealthy, as the
-    /// router's health-check routing settings say.
-    pub async fn health_check_filter(
+    pub(crate) async fn health_check_filter(
         &self,
         settings: &Settings,
         deployments: Vec<Arc<Deployment>>,
-        when_all_unhealthy: WhenAllUnhealthy,
-    ) -> Vec<Arc<Deployment>> {
-        if !settings.enable_health_check_routing {
-            return deployments;
-        }
+        model: &str,
+        fallback_hop: bool,
+        fail_open: Option<WhenAllUnhealthy>,
+    ) -> Result<Vec<Arc<Deployment>>, Error> {
         let scoped = settings.background_health_check_model_groups.as_deref();
-        // With an allowed_fails_policy cooldowns are the only exclusion, unless the filter is
-        // scoped to listed groups.
-        if settings.allowed_fails_policy.is_some() && scoped.is_none() {
-            return deployments;
+        let filter_open = fail_open.filter(|_| {
+            settings.enable_health_check_routing
+                && (settings.allowed_fails_policy.is_none() || scoped.is_some())
+                && deployments
+                    .iter()
+                    .any(|d| !settings.requires_fresh_health(d))
+        });
+        let strict = deployments
+            .iter()
+            .any(|d| settings.requires_fresh_health(d));
+        if !strict && filter_open.is_none() {
+            return Ok(deployments);
         }
-        // A read that fails counts as no health state.
-        let states = self.cache().health_states().await.unwrap_or_default();
+        let states = self.cache().health_states().await;
         let now = self
             .now_time()
             .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs_f64())
-            .unwrap_or_default();
-        let unhealthy = unhealthy_ids(&states, now, settings.health_check_staleness.as_secs_f64());
-        if unhealthy.is_empty() {
-            return deployments;
+            .map_or(0.0, |age| age.as_secs_f64());
+        let staleness = settings.health_check_staleness.as_secs_f64();
+        let (mut healthy, mut unhealthy, mut stale, mut unknown) = (0, 0, 0, 0);
+        let eligible: Vec<_> = deployments
+            .into_iter()
+            .filter(|d| {
+                if !settings.requires_fresh_health(d) {
+                    return true;
+                }
+                match states.as_ref().ok().and_then(|states| states.get(&d.id)) {
+                    Some(state) if (0.0..staleness).contains(&(now - state.timestamp)) => {
+                        if state.is_healthy {
+                            healthy += 1;
+                        } else {
+                            unhealthy += 1;
+                        }
+                        state.is_healthy
+                    }
+                    Some(_) => {
+                        stale += 1;
+                        false
+                    }
+                    None => {
+                        unknown += 1;
+                        false
+                    }
+                }
+            })
+            .collect();
+        if strict && eligible.is_empty() {
+            tracing::debug!(
+                model_group = model,
+                policy = "fail_closed",
+                healthy,
+                unhealthy,
+                stale,
+                unknown,
+                eligible = 0,
+                fallback_hop,
+                cache_read_failed = states.is_err(),
+                "No deployments have fresh positive health checks"
+            );
+            return Err(Error::HealthCheckUnavailable {
+                model: model.to_owned(),
+            });
         }
-        let filtered: Vec<Arc<Deployment>> = deployments
+        let (Some(when_all_unhealthy), Ok(states)) = (filter_open, states) else {
+            return Ok(eligible);
+        };
+        let unhealthy = unhealthy_ids(&states, now, staleness);
+        if unhealthy.is_empty() {
+            return Ok(eligible);
+        }
+        let filtered: Vec<_> = eligible
             .iter()
             .filter(|d| {
-                !unhealthy.contains(&d.id)
+                settings.requires_fresh_health(d)
+                    || !unhealthy.contains(&d.id)
                     || scoped.is_some_and(|groups| !groups.contains(&d.model_name))
             })
             .cloned()
             .collect();
-        match (filtered.is_empty(), when_all_unhealthy) {
-            (false, _) => filtered,
-            (true, WhenAllUnhealthy::KeepAll) => deployments,
-            (true, WhenAllUnhealthy::Nothing) => Vec::new(),
+        if filtered.is_empty() && when_all_unhealthy == WhenAllUnhealthy::KeepAll {
+            return Ok(eligible);
         }
+        Ok(filtered)
     }
 }
 

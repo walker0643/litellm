@@ -36,6 +36,7 @@ from litellm.types.router import (
     FallbackBudgetCheck,
     FallbackRateLimitCheck,
     GuardrailTypedDict,
+    HealthCheckFailurePolicy,
     LiteLLM_Params,
     ModelGroupInfo,
     OptionalPreCallChecks,
@@ -127,6 +128,8 @@ def _router_init(
     auto_router_capability_limit: AutoRouterCapabilityLimit | None = None,
     session_affinity_repin_on_failover: bool = False,
     enable_cross_model_group_collision_check: bool | None = None,
+    health_check_failure_policy: HealthCheckFailurePolicy = "fail_open",
+    model_group_health_policies: Mapping[str, HealthCheckFailurePolicy] | None = None,
 ) -> None:
     """
     Initialize the Router class with the given parameters for caching, reliability, and routing strategy.

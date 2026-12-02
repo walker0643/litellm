@@ -185,6 +185,9 @@ pub struct RouterConfig {
     /// (`async_callback_filter_deployments`).
     pub callback_filters: bool,
     pub enable_health_check_routing: bool,
+    pub health_check_failure_policy: litellm_router_types::HealthCheckFailurePolicy,
+    pub model_group_health_policies:
+        BTreeMap<String, litellm_router_types::HealthCheckFailurePolicy>,
     /// The `optional_pre_call_checks` the core runs itself. A host that runs Python's checks
     /// leaves it empty, so no check runs twice.
     pub pre_call_checks: PreCallChecks,
@@ -303,6 +306,11 @@ impl RouterConfig {
             request_timeout: settings.request_timeout,
             enable_pre_call_checks: settings.enable_pre_call_checks.unwrap_or(false),
             enable_health_check_routing: settings.enable_health_check_routing.unwrap_or(false),
+            health_check_failure_policy: settings.health_check_failure_policy.unwrap_or_default(),
+            model_group_health_policies: settings
+                .model_group_health_policies
+                .clone()
+                .unwrap_or_default(),
             pre_call_checks: PreCallChecks::of(
                 settings
                     .optional_pre_call_checks

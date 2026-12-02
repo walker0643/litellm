@@ -31,6 +31,15 @@ pub enum OptionalPreCallCheck {
     Other(String),
 }
 
+/// How routing responds to missing, stale or negative deployment health results.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, strum::VariantArray)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthCheckFailurePolicy {
+    #[default]
+    FailOpen,
+    FailClosed,
+}
+
 /// A proxy config's `router_settings`, as written. What each setting means, and its default when
 /// unset, is the router core's.
 #[derive(Clone, Default, Deserialize)]
@@ -61,6 +70,8 @@ pub struct RouterSettings {
     pub enable_pre_call_checks: Option<bool>,
     pub enable_weighted_failover: Option<bool>,
     pub enable_health_check_routing: Option<bool>,
+    pub health_check_failure_policy: Option<HealthCheckFailurePolicy>,
+    pub model_group_health_policies: Option<BTreeMap<String, HealthCheckFailurePolicy>>,
     pub enable_cross_model_group_collision_check: Option<bool>,
     pub fallback_on_unsupported_params: Option<bool>,
     pub enable_tag_filtering: Option<bool>,

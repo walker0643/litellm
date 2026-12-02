@@ -123,7 +123,12 @@ def _copy(value: object) -> object:
 # -- settings ------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", sorted(set(SETTING_FIELDS) - {"kubernetes_pod_discovery"}))
+@pytest.mark.parametrize(
+    "name",
+    sorted(
+        set(SETTING_FIELDS) - {"kubernetes_pod_discovery", "health_check_failure_policy", "model_group_health_policies"}
+    ),
+)
 def test_a_setting_attribute_reads_the_configured_setting(make_core: MakeCore, name: str) -> None:
     router: Final = _configured(make_core)
     value: Final = read(router, name)

@@ -220,6 +220,9 @@ ContentPolicyFallbackRule: TypeAlias = Annotated[Mapping[str, FallbackTargets], 
 ContentPolicyFallbackRules: TypeAlias = Sequence[ContentPolicyFallbackRule]
 
 
+HealthCheckFailurePolicy: TypeAlias = Literal["fail_open", "fail_closed"]
+
+
 class UpdateRouterConfig(LiteLLMBaseModel):
     """
     Set of params that you can modify via `router.update_settings()`.
@@ -247,6 +250,8 @@ class UpdateRouterConfig(LiteLLMBaseModel):
     optional_pre_call_checks: OptionalPreCallChecks | None = None
     fallback_on_unsupported_params: bool | None = None
     fallback_on_saturation: bool | None = None
+    health_check_failure_policy: HealthCheckFailurePolicy | None = None
+    model_group_health_policies: Mapping[str, HealthCheckFailurePolicy] | None = None
 
     model_config = ConfigDict(protected_namespaces=())
 

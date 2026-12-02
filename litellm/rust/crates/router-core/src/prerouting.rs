@@ -49,14 +49,30 @@ pub enum PreRouted {
 impl<H: RouterHost> Call<'_, H> {
     /// What a pick of `pre_route.name` serves: the host's pre-routed group or custom pick, else the
     /// name itself. Only picks that ask for it pre-route (`request.pre_routes`).
-    pub(crate) async fn pre_routed(&self, pre_route: PreRoute<'_>) -> Result<PreRouted, Error> {
+    pub(crate) async fn pre_routed(
+        &self,
+        settings: &crate::settings::Settings,
+        pre_route: PreRoute<'_>,
+    ) -> Result<PreRouted, Error> {
         if !pre_route.request.pre_routes {
             return Ok(PreRouted::Model(pre_route.name.to_owned()));
         }
-        Ok(self
+        let routed = self
             .host
             .pre_route(&pre_route)
             .await?
-            .unwrap_or_else(|| PreRouted::Model(pre_route.name.to_owned())))
+            .unwrap_or_else(|| PreRouted::Model(pre_route.name.to_owned()));
+        if let PreRouted::Deployment(deployment) = &routed {
+            self.health()
+                .health_check_filter(
+                    settings,
+                    vec![deployment.clone()],
+                    &deployment.model_name,
+                    pre_route.fallback_depth > 0,
+                    None,
+                )
+                .await?;
+        }
+        Ok(routed)
     }
 }

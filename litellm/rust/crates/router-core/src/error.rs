@@ -41,6 +41,8 @@ pub enum Error {
         /// strategy refused every candidate.
         request_ids: Option<Vec<String>>,
     },
+    #[error("No healthy deployments are currently available for model group '{model}'.")]
+    HealthCheckUnavailable { model: String },
     #[error("the attempt failed")]
     Attempt {
         #[source]
@@ -142,6 +144,10 @@ impl From<AttemptError> for Error {
 }
 
 impl Error {
+    pub(crate) fn health_check_unavailable(&self) -> bool {
+        matches!(self, Self::HealthCheckUnavailable { .. })
+    }
+
     /// The refusal behind this error, when a pre-call check turned the picked deployment away.
     pub fn as_refused(&self) -> Option<&Refused> {
         match self {
@@ -161,6 +167,7 @@ impl Error {
             | Self::Refused(_)
             | Self::UnknownModel { .. }
             | Self::NoHealthyDeployments { .. }
+            | Self::HealthCheckUnavailable { .. }
             | Self::Cache(_)
             | Self::Retired
             | Self::Paused { .. }
@@ -210,7 +217,9 @@ impl Error {
             Self::UnsupportedParams { .. } => {
                 (&["UnsupportedParamsError", "BadRequestError"], Some(400))
             }
-            Self::Paused { .. } => (&["ServiceUnavailableError"], Some(503)),
+            Self::Paused { .. } | Self::HealthCheckUnavailable { .. } => {
+                (&["ServiceUnavailableError"], Some(503))
+            }
             Self::NoHealthyDeployments { .. } => (&["RouterRateLimitError", "ValueError"], None),
             Self::RoutingPluginsLeftNothing { .. } | Self::RoutingPluginsNeedAsync => {
                 (&["ValueError"], None)
@@ -241,6 +250,9 @@ impl Error {
             Self::NoHealthyDeployments { model, request_ids } => Self::NoHealthyDeployments {
                 model: model.clone(),
                 request_ids: request_ids.clone(),
+            },
+            Self::HealthCheckUnavailable { model } => Self::HealthCheckUnavailable {
+                model: model.clone(),
             },
             Self::Paused { model } => Self::Paused {
                 model: model.clone(),

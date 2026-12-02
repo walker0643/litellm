@@ -472,25 +472,26 @@ impl<H: RouterHost> Call<'_, H> {
             let ids: Vec<String> = all.iter().map(|d| d.id.clone()).collect();
             self.health().cooling(&ids, !skip_batch_only).await?
         };
-        // Health-check filtering runs before the cooldown filter, except for a deployment named
-        // by its id and the healthy count a retry decision reads.
-        let checked = if resolution.kind.is_single() || inputs.count_only {
-            all.clone()
-        } else {
-            let when_all_unhealthy = if request.health_check_probe {
+        let fail_open = (!resolution.kind.is_single() && !inputs.count_only).then_some(
+            if request.health_check_probe {
                 WhenAllUnhealthy::Nothing
             } else {
                 WhenAllUnhealthy::KeepAll
-            };
-            let unpaused: Vec<Arc<Deployment>> = all
-                .iter()
-                .filter(|d| !d.model_info.blocked)
-                .cloned()
-                .collect();
-            self.health()
-                .health_check_filter(settings, unpaused, when_all_unhealthy)
-                .await
-        };
+            },
+        );
+        let checked = self
+            .health()
+            .health_check_filter(
+                settings,
+                all.iter()
+                    .filter(|d| !d.model_info.blocked)
+                    .cloned()
+                    .collect(),
+                &resolution.group,
+                inputs.fallback_hop,
+                fail_open,
+            )
+            .await?;
         let mut healthy: Vec<Arc<Deployment>> = checked
             .iter()
             .filter(|d| !cooling.iter().any(|(id, _)| *id == d.id))

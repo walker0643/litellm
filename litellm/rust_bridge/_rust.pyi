@@ -3201,6 +3201,7 @@ class _FailedStep(_Step):
         "config",
         "unknown_model",
         "no_healthy_deployments",
+        "health_check_unavailable",
         "attempt",
         "cache",
         "retired",
